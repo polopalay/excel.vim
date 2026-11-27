@@ -1,0 +1,8 @@
+WRN 2026-09-15T09:38:39.079 ?.30106    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/1gvVcY/nvim.30106.0
+WRN 2026-09-15T09:38:55.836 ?.30147    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/3MX1cO/nvim.30147.0
+WRN 2026-09-15T09:39:06.499 ?.30169    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/Ppf9pY/nvim.30169.0
+WRN 2026-09-15T09:39:12.412 ?.30391    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/FwYOOG/nvim.30391.0
+WRN 2026-09-15T09:39:19.335 ?.30397    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/X5w5Fb/nvim.30397.0
+WRN 2026-09-15T09:40:00.999 ?.30690    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/JAeHzT/nvim.30690.0
+WRN 2026-09-15T09:40:18.460 ?.30718    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/aWH6I2/nvim.30718.0
+WRN 2026-09-15T09:41:00.770 ?.30877    server_start:197: Failed to start server: operation not permitted: /tmp/nvim.machd/neY43e/nvim.30877.0

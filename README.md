@@ -19,7 +19,7 @@ No Microsoft Excel, LibreOffice, WPS Office, Python, or OpenPyXL is required.
 * Rename worksheets
 * Delete worksheets
 * Switch between worksheets
-* Automatic reload after saving
+* Save updates the buffer in place (cursor and scroll position stay)
 * Automatic first-time Rust build
 * Pure Rust backend
 
@@ -345,8 +345,11 @@ Additional features
 
 * Only `.xlsx` files are supported
 * Cross-worksheet references are not yet supported
-* Shared formulas are not yet supported
 * Named ranges are not yet supported
+* Inserting/deleting rows does not shift conditional formatting, data validation, hyperlinks or references from other sheets
+* Undo (`u`) does not go back past `:w`, a style/merge command or a sheet switch
+* A `|` inside a cell is shown and typed as `\|`
+* Run `cargo test --release` in `rs/` for the round-trip checks
 * `TODAY()` and `NOW()` currently use UTC time
 * Date values are stored as native Excel serial numbers
 * Number formatting (currency, percentage, and date display formats) is not yet applied automatically
@@ -544,8 +547,10 @@ The plugin automatically overrides Vim's built-in `zip.vim` handlers for `.xlsx`
 
 * Only `.xlsx` files are supported
 * Cross-worksheet references are not yet supported
-* Shared formulas are not yet supported
 * Named ranges are not yet supported
+* Inserting/deleting rows does not shift conditional formatting, data validation, hyperlinks or references from other sheets
+* A `|` inside a cell is shown and typed as `\|`
+* Run `cargo test --release` in `rs/` for the round-trip checks
 * Charts are not editable
 * Embedded images are ignored
 * Pivot tables are not editable

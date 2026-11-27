@@ -12,7 +12,7 @@ use zip::ZipArchive;
 
 use crate::coord::ref_to_col_row;
 use crate::error::{AppError, AppResult};
-use crate::model::{CellStyle, MergeRange, Rgb, SheetData, SheetEntry};
+use crate::model::{CellStyle, MergeRange, OrigCell, Rgb, SheetData, SheetEntry};
 
 /// Đọc toàn bộ bytes của 1 entry trong zip theo path, trả lỗi rõ ràng nếu
 /// không tồn tại (file .xlsx bị hỏng / không đúng cấu trúc OOXML).
@@ -208,7 +208,8 @@ pub fn read_styles(bytes: Option<&[u8]>) -> AppResult<Vec<CellStyle>> {
 
     let styles = xfs
         .into_iter()
-        .map(|(font_id, fill_id)| {
+        .enumerate()
+        .map(|(base, (font_id, fill_id))| {
             let font = fonts.get(font_id as usize).cloned().unwrap_or_default();
             let fill = fills.get(fill_id as usize).cloned().unwrap_or_default();
             CellStyle {
@@ -216,6 +217,7 @@ pub fn read_styles(bytes: Option<&[u8]>) -> AppResult<Vec<CellStyle>> {
                 italic: font.italic,
                 font_color: font.color,
                 bg_color: fill.bg,
+                base: base as u32,
             }
         })
         .collect();
@@ -322,6 +324,12 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
 
     let mut sheet = SheetData::default();
     sheet.styles = styles.to_vec();
+    sheet.source = xml.to_vec();
+    let mut cell_start = 0usize;
+    let (mut cur_row, mut next_col) = (0u32, 1u32);
+    let mut cur_shared: Option<String> = None;
+    let mut masters: BTreeMap<String, (u32, u32, String)> = BTreeMap::new();
+    let mut dependents: Vec<(u32, u32, String)> = Vec::new();
 
     // Trạng thái đang đọc 1 <c> cell
     let mut cur_ref: Option<String> = None;
@@ -341,76 +349,98 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
     let mut in_f = false;
 
     loop {
+        let before = reader.buffer_position();
         match reader.read_event_into(&mut buf)? {
             Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"dimension" => {
                 if let Some(ref_attr) = get_attr(&e, "ref")? {
                     // ref dạng "A1:F20" hoặc chỉ "A1" nếu sheet trống/1 cell
-                    if let Some((_, _, max_c, max_r)) =
-                        crate::coord::parse_range(&ref_attr).ok()
-                    {
+                    if let Ok((_, _, max_c, max_r)) = crate::coord::parse_range(&ref_attr) {
                         sheet.max_row = max_r;
                         sheet.max_col = max_c;
                     }
                 }
             }
-            Event::Start(e) if e.local_name().as_ref() == b"c" => {
-                in_c = true;
-                cur_ref = get_attr(&e, "r")?;
-                cur_type = get_attr(&e, "t")?;
-                cur_style_id = get_attr(&e, "s")?.and_then(|s| s.parse().ok());
+            Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == b"row" => {
+                cur_row = get_attr(e, "r")?.and_then(|v| v.parse().ok()).unwrap_or(cur_row + 1);
+                next_col = 1;
+                let mut attrs = String::new();
+                for a in e.attributes() {
+                    let a = a?;
+                    if a.key.as_ref() != b"r" && a.key.as_ref() != b"spans" {
+                        attrs.push_str(&format!(
+                            " {}=\"{}\"",
+                            String::from_utf8_lossy(a.key.as_ref()),
+                            String::from_utf8_lossy(&a.value)
+                        ));
+                    }
+                }
+                if !attrs.is_empty() {
+                    sheet.row_attrs.insert(cur_row, attrs);
+                }
+            }
+            ref ev @ (Event::Start(ref e) | Event::Empty(ref e)) if e.local_name().as_ref() == b"c" => {
+                cell_start = before;
+                cur_ref = Some(match get_attr(e, "r")? {
+                    Some(r) => r,
+                    None => crate::coord::col_row_to_ref(next_col, cur_row.max(1)),
+                });
+                cur_type = get_attr(e, "t")?;
+                cur_style_id = get_attr(e, "s")?.and_then(|s| s.parse().ok());
                 cur_value.clear();
                 cur_formula.clear();
                 cur_formula_type = None;
-            }
-            Event::Empty(e) if e.local_name().as_ref() == b"c" => {
-                // <c r="A1"/> hoàn toàn rỗng (tự đóng, không có <v> con).
-                // Không có giá trị để lưu, nhưng vẫn cần mở rộng bounds để
-                // dimension/max_row/max_col phản ánh đúng kích thước sheet.
-                if let Some(r) = get_attr(&e, "r")? {
-                    if let Ok((col, row)) = ref_to_col_row(&r) {
-                        if row > sheet.max_row {
-                            sheet.max_row = row;
-                        }
-                        if col > sheet.max_col {
-                            sheet.max_col = col;
-                        }
-                        if let Some(sid) = get_attr(&e, "s")?.and_then(|s| s.parse::<u32>().ok()) {
-                            if sid != 0 {
-                                sheet.cell_style_id.insert((row, col), sid);
-                            }
-                        }
+                cur_shared = None;
+                if matches!(ev, Event::Start(_)) {
+                    in_c = true;
+                } else if let Some(r) = cur_ref.take() {
+                    // <c r="A1"/> rỗng
+                    let (col, row) = ref_to_col_row(&r)?;
+                    next_col = col + 1;
+                    sheet.max_row = sheet.max_row.max(row);
+                    sheet.max_col = sheet.max_col.max(col);
+                    let style = cur_style_id.unwrap_or(0);
+                    if style != 0 {
+                        sheet.cell_style_id.insert((row, col), style);
                     }
+                    let raw = raw_cell(&xml[cell_start..reader.buffer_position()], &r);
+                    sheet.orig.insert((row, col), OrigCell { style, raw, ..Default::default() });
                 }
             }
             Event::End(e) if e.local_name().as_ref() == b"c" => {
                 in_c = false;
                 if let Some(cell_ref) = cur_ref.take() {
                     let (col, row) = ref_to_col_row(&cell_ref)?;
-                    if let Some(sid) = cur_style_id {
-                        if sid != 0 {
-                            sheet.cell_style_id.insert((row, col), sid);
-                        }
+                    next_col = col + 1;
+                    let style = cur_style_id.unwrap_or(0);
+                    if style != 0 {
+                        sheet.cell_style_id.insert((row, col), style);
                     }
-                    // Chỉ lưu formula "normal" (không có attribute t, hoặc
-                    // t="normal") — shared/array formula bị bỏ qua vì cần
-                    // dịch offset cell reference, chưa hỗ trợ (xem comment
-                    // ở khai báo cur_formula_type phía trên).
-                    if !cur_formula.is_empty()
-                        && cur_formula_type.as_deref().unwrap_or("normal") == "normal"
-                    {
+                    let kind = cur_formula_type.as_deref().unwrap_or("normal");
+                    if kind == "normal" && !cur_formula.is_empty() {
                         sheet.formulas.insert((row, col), cur_formula.clone());
+                    } else if kind == "shared" {
+                        if let Some(si) = &cur_shared {
+                            if cur_formula.is_empty() {
+                                dependents.push((row, col, si.clone()));
+                            } else {
+                                masters.insert(si.clone(), (row, col, cur_formula.clone()));
+                                sheet.formulas.insert((row, col), cur_formula.clone());
+                            }
+                        }
                     }
                     let resolved = resolve_value(&cur_type, &cur_value, shared_strings);
+                    sheet.orig.insert((row, col), OrigCell {
+                        value: resolved.clone(),
+                        formula: None, // điền sau khi giải shared formula
+                        style,
+                        kind: cur_type.take(),
+                        shared: cur_shared.take(),
+                        raw: raw_cell(&xml[cell_start..reader.buffer_position()], &cell_ref),
+                    });
+                    sheet.max_row = sheet.max_row.max(row);
+                    sheet.max_col = sheet.max_col.max(col);
                     if !resolved.is_empty() {
                         sheet.set(row, col, resolved);
-                    } else {
-                        // Vẫn cập nhật bounds dù cell rỗng, để giữ đúng max_row/max_col
-                        if row > sheet.max_row {
-                            sheet.max_row = row;
-                        }
-                        if col > sheet.max_col {
-                            sheet.max_col = col;
-                        }
                     }
                 }
                 cur_type = None;
@@ -429,13 +459,12 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
                 in_f = true;
                 cur_formula.clear();
                 cur_formula_type = get_attr(&e, "t")?; // None = "normal"
+                cur_shared = get_attr(&e, "si")?;
             }
             Event::Empty(e) if in_c && e.local_name().as_ref() == b"f" => {
-                // <f t="shared" si="3"/>: ô KHÔNG phải master của shared
-                // formula group, không có text -> bỏ qua. Giá trị cache
-                // <v> vẫn được đọc bình thường nên cell vẫn hiển thị đúng,
-                // chỉ không hover/tính lại được (xem README phần Giới hạn).
-                let _ = e;
+                // <f t="shared" si="3"/>: ô phụ thuộc, giải sau từ ô master.
+                cur_formula_type = get_attr(&e, "t")?;
+                cur_shared = get_attr(&e, "si")?;
             }
             Event::End(e) if e.local_name().as_ref() == b"f" => {
                 in_f = false;
@@ -473,8 +502,36 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
         buf.clear();
     }
 
+    for (row, col, si) in dependents {
+        if let Some((r0, c0, text)) = masters.get(&si) {
+            let f = crate::formula::shift_formula_refs(
+                text,
+                row as i64 - *r0 as i64,
+                col as i64 - *c0 as i64,
+            );
+            sheet.formulas.insert((row, col), f);
+        }
+    }
+    for (key, f) in &sheet.formulas {
+        if let Some(o) = sheet.orig.get_mut(key) {
+            o.formula = Some(f.clone());
+        }
+    }
+
     sheet.recompute_bounds();
     Ok(sheet)
+}
+
+/// Bytes gốc của 1 <c>, bảo đảm có attribute r (để chèn lại đúng chỗ).
+fn raw_cell(bytes: &[u8], cell_ref: &str) -> String {
+    let mut s = String::from_utf8_lossy(bytes).trim_start().to_string();
+    let head = s.find('>').unwrap_or(0);
+    if !s[..head].contains(" r=\"") {
+        if let Some(at) = s.find([' ', '/', '>']) {
+            s.insert_str(at, &format!(" r=\"{cell_ref}\""));
+        }
+    }
+    s
 }
 
 /// Resolve giá trị thô (<v> text) theo type attribute, giống cách Excel diễn

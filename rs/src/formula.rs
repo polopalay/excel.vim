@@ -900,7 +900,16 @@ pub fn evaluate_all(sheet: &mut SheetData) {
     }
     for &(row, col) in &coords {
         if let Some(v) = cache.get(&(row, col)) {
-            sheet.set(row, col, v.to_display_string());
+            // Hàm/cú pháp chưa hỗ trợ: công thức không đổi thì giữ giá trị
+            // Excel đã cache, đừng ghi đè bằng #NAME?.
+            let cached = sheet.orig.get(&(row, col)).filter(|o| {
+                matches!(v, Value::Error(_))
+                    && o.formula.as_ref() == sheet.formulas.get(&(row, col))
+                    && !o.value.is_empty()
+                    && !o.value.starts_with('#')
+            });
+            let text = cached.map(|o| o.value.clone()).unwrap_or_else(|| v.to_display_string());
+            sheet.set(row, col, text);
         }
     }
 }
@@ -942,6 +951,31 @@ pub fn sheet_with_formula_text_shown(sheet: &SheetData) -> SheetData {
 /// từ trước của module này), và không tự phát hiện #REF! khi shift ra
 /// ngoài biên (row/col < 1 sẽ bị kẹp về 1 thay vì báo lỗi).
 pub fn shift_formula_refs(formula: &str, row_delta: i64, col_delta: i64) -> String {
+    map_formula_refs(formula, false, |col, col_abs, row, row_abs, _| {
+        (
+            if col_abs { col } else { (col as i64 + col_delta).max(1) as u32 },
+            if row_abs { row } else { (row + row_delta).max(1) },
+        )
+    })
+}
+
+/// Đổi số dòng của mọi ref trong sheet hiện tại (sau khi chèn/xoá dòng).
+/// `row_map(dòng, dòng đầu vùng nếu ref này là cuối vùng)`.
+pub fn remap_formula_rows(formula: &str, row_map: impl Fn(u32, Option<u32>) -> u32) -> String {
+    map_formula_refs(formula, true, |col, _, row, _, start| {
+        (col, row_map(row as u32, start.map(|s| s as u32)) as i64)
+    })
+}
+
+fn map_formula_refs(
+    formula: &str,
+    local_only: bool,
+    map: impl Fn(u32, bool, i64, bool, Option<i64>) -> (u32, i64),
+) -> String {
+    // (vị trí ngay sau ref trước, dòng của nó): để biết ref là cuối vùng "A1:B2"
+    let mut previous: Option<(usize, i64)> = None;
+    // true khi ref đang xét thuộc sheet khác ("Sheet2!A1:B2")
+    let mut qualified = false;
     let chars: Vec<char> = formula.chars().collect();
     let mut out = String::with_capacity(formula.len());
     let mut i = 0;
@@ -1001,16 +1035,17 @@ pub fn shift_formula_refs(formula: &str, row_delta: i64, col_delta: i64) -> Stri
                     let old_col = crate::coord::letters_to_col(&letters);
                     let old_row: i64 = digits.parse().unwrap_or(1);
 
-                    let new_col = if col_absolute {
-                        old_col
+                    qualified = start > 0
+                        && (chars[start - 1] == '!' || (chars[start - 1] == ':' && qualified));
+                    let (new_col, new_row) = if local_only && qualified {
+                        (old_col, old_row)
                     } else {
-                        (old_col as i64 + col_delta).max(1) as u32
+                        let range_start = previous
+                            .filter(|&(end, _)| end + 1 == start && chars[end] == ':')
+                            .map(|p| p.1);
+                        map(old_col, col_absolute, old_row, row_absolute, range_start)
                     };
-                    let new_row = if row_absolute {
-                        old_row
-                    } else {
-                        (old_row + row_delta).max(1)
-                    };
+                    previous = Some((k, old_row));
 
                     if col_absolute {
                         out.push('$');

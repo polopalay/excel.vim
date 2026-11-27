@@ -60,14 +60,17 @@ augroup END
 " Đảm bảo binary excel đã được build trước khi dùng, nếu chưa thì build
 " ----------------------------------------------------------------------------
 function! s:EnsureBuilt() abort
+    " Build lại cả khi source mới hơn binary (sau khi cập nhật plugin).
+    let l:src = glob(s:rs_root . '/src/*.rs', 0, 1) + [s:rs_root . '/Cargo.toml']
     if filereadable(s:excel_bin)
+                \ && getftime(s:excel_bin) >= max(map(l:src, 'getftime(v:val)'))
         return 1
     endif
-    echo 'First build excel...'
-	if executable('cargo') == 0
-    	echoerr 'cargo not found in PATH'
-    	return 0
-	endif
+    echo 'Building excel...'
+    if executable('cargo') == 0
+        echoerr 'cargo not found in PATH'
+        return filereadable(s:excel_bin)
+    endif
     let l:cmd =
                 \ 'cargo build --release --manifest-path '
                 \ . shellescape(s:rs_root . '/Cargo.toml')
@@ -85,56 +88,44 @@ endfunction
 " Tô màu cú pháp (syntax highlight) cho nội dung file Excel hiển thị dạng bảng
 " ----------------------------------------------------------------------------
 function! ExcelSetupHighlight()
-    " Xoá hết các match cũ trước khi setup lại (tránh chồng nhiều lần)
-    silent! call clearmatches()
     " Định nghĩa các highlight group riêng cho Excel
     highlight ExcelBorder guifg=#9ca0b0 ctermfg=245
     highlight ExcelDate   guifg=#40a02b ctermfg=70
     highlight ExcelLink   guifg=#0000ff ctermfg=12 gui=underline cterm=underline
     " ExcelNumber dùng chung style với group Number có sẵn của Vim
     highlight default link ExcelNumber Number
-    " --- Viền bảng: +, |, dãy dấu - ---
-    call matchadd('ExcelBorder', '[+]', 5)
-    call matchadd('ExcelBorder', '[|]', 5)
-    call matchadd('ExcelBorder', '-\+', 5)
-    " --- URL: http/https/ftp ---
-    call matchadd(
-            \ 'ExcelLink',
-            \ '\v%(https?|ftp)://[[:alnum:]/._~:?#[\]@!$&''()*+,;=%-]+',
-            \ 30
-            \ )
-    " --- Số nguyên hoặc số thực ---
-    call matchadd(
-            \ 'ExcelNumber',
-            \ '\v<\d+(\.\d+)?>',
-            \ 15
-            \ )
-    " --- Ngày tháng: hỗ trợ nhiều định dạng phổ biến ---
-    " dd/mm/yyyy hoặc dd/mm/yy (có thể kèm giờ:phút:giây)
-    " mm/yyyy
-    " yyyy-mm-dd (có thể kèm giờ:phút:giây)
-    " dd-mm-yyyy
-    call matchadd(
-            \ 'ExcelDate',
-            \ '\v<('
-            \ . '\d{1,2}/\d{1,2}/\d{2,4}(\s+\d{1,2}:\d{2}(:\d{2})?)?'
-            \ . '|'
-            \ . '\d{1,2}/\d{4}'
-            \ . '|'
-            \ . '\d{4}-\d{1,2}-\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?)?'
-            \ . '|'
-            \ . '\d{1,2}-\d{1,2}-\d{4}'
-            \ . ')>',
-            \ 20
-            \ )
-    call matchadd(
-            \ 'ExcelDate',
-            \ '\v<\d{4}-\d{1,2}-\d{1,2}([ T]\d{1,2}:\d{2}(:\d{2})?(\.\d+)?)?>',
-            \ 20
-            \ )
-    " --- Style thực từ file Excel (bold/italic/màu chữ/màu nền), parse từ
-    " khối metadata @@STYLE@@ do binary excel xuất kèm sau bảng ASCII ---
+    " :syntax là buffer-local và chỉ tính cho dòng đang hiển thị
+    call s:ExcelSyntax()
+    " --- Style thực từ file Excel (bold/italic/màu chữ/màu nền) ---
     call s:ExcelApplyCellStyles()
+endfunction
+function! s:ExcelSyntax() abort
+    syntax clear
+    syntax match ExcelBorder /[+|]\|-\+/
+    syntax match ExcelNumber /\v<\d+(\.\d+)?>/
+    " dd/mm/yyyy, mm/yyyy, yyyy-mm-dd, dd-mm-yyyy (có thể kèm giờ)
+    syntax match ExcelDate /\v<(\d{1,2}\/\d{1,2}\/\d{2,4}(\s+\d{1,2}:\d{2}(:\d{2})?)?|\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2}([ T]\s*\d{1,2}:\d{2}(:\d{2})?(\.\d+)?)?|\d{1,2}-\d{1,2}-\d{4})>/
+    syntax match ExcelLink /\v%(https?|ftp):\/\/[[:alnum:]\/._~:?#[\]@!$&'()*+,;=%-]+/
+endfunction
+augroup ExcelSyntaxGroup
+    autocmd!
+    autocmd Syntax excel call s:ExcelSyntax()
+augroup END
+if has('nvim')
+    let s:ns = nvim_create_namespace('excel_vim')
+endif
+" Tô 1 vùng theo toạ độ: extmark (Neovim) / text property (Vim). Buffer-local
+" và không làm chậm redraw như hàng chục nghìn match theo window.
+function! s:ExcelMark(group, line, col, len) abort
+    if has('nvim')
+        call nvim_buf_set_extmark(0, s:ns, a:line - 1, a:col - 1,
+                    \ {'end_col': a:col - 1 + a:len, 'hl_group': a:group})
+    elseif has('textprop')
+        if empty(prop_type_get(a:group))
+            call prop_type_add(a:group, {'highlight': a:group})
+        endif
+        call prop_add(a:line, a:col, {'type': a:group, 'length': a:len})
+    endif
 endfunction
 " ----------------------------------------------------------------------------
 " s:ExcelHighlightGroupName(): sinh tên highlight group duy nhất, ổn định
@@ -191,16 +182,21 @@ endfunction
 let s:excel_hl_defined = {}
 " ----------------------------------------------------------------------------
 " s:ExcelApplyCellStyles(): đọc b:xlsx_style_meta (đã parse từ khối
-" @@STYLE@@...@@END@@ trong output của lệnh open/save), tạo highlight group
-" tương ứng và gọi matchaddpos() để tô đúng vùng buffer.
+" khối @@META@@ trong output của lệnh open/save), tạo highlight group
+" tương ứng và gọi s:ExcelMark() để tô đúng vùng buffer.
 "
 " Lưu ý quan trọng về cột: binary excel tính col_start/col_end theo SỐ KÝ TỰ
 " Unicode (char index, để khớp độ rộng cột ASCII table có dấu tiếng Việt),
-" nhưng matchaddpos() của Vim lại cần BYTE index trong dòng. Nên phải
+" nhưng extmark / prop_add lại cần BYTE index trong dòng. Nên phải
 " convert qua byteidx() trước khi gọi, nếu không vùng tô sẽ bị lệch khi dòng
 " có ký tự tiếng Việt nằm trước vị trí cần tô.
 " ----------------------------------------------------------------------------
 function! s:ExcelApplyCellStyles() abort
+    if has('nvim')
+        call nvim_buf_clear_namespace(0, s:ns, 0, -1)
+    elseif has('textprop')
+        call prop_clear(1, line('$'))
+    endif
     if !exists('b:xlsx_style_meta') || empty(b:xlsx_style_meta)
         return
     endif
@@ -226,13 +222,13 @@ function! s:ExcelApplyCellStyles() abort
             call s:ExcelDefineHighlight(l:group, l:bold, l:italic, l:font_hex, l:bg_hex)
             let s:excel_hl_defined[l:group] = 1
         endif
-        " matchaddpos nhận col theo byte (1-based) -> +1 vì byteidx() là 0-based
-        call matchaddpos(l:group, [[l:line, l:byte_start + 1, l:byte_len]], 50)
+        " col tính theo byte (1-based) -> +1 vì byteidx() là 0-based
+        call s:ExcelMark(l:group, l:line, l:byte_start + 1, l:byte_len)
     endfor
 endfunction
 " ----------------------------------------------------------------------------
 " s:ExcelCellRefAt(line, vcol): tìm cell Excel (ví dụ "B2") chứa vị trí
-" (line, vcol) trong buffer, dựa vào b:xlsx_cell_map đã parse từ @@CELLMAP@@.
+" (line, vcol) trong buffer, dựa vào b:xlsx_cells đã parse từ @@META@@.
 "
 " QUAN TRỌNG: `vcol` phải là VIRTUAL COLUMN (kết quả của virtcol(), KHÔNG
 " phải col()/byte column), và so sánh trực tiếp với char_start/char_end từ
@@ -241,23 +237,23 @@ endfunction
 " lý đúng các dòng có độ dài byte khác nhau do dấu tiếng Việt: byte offset
 " của "cùng 1 cột nhìn thấy" lệch nhau giữa các dòng, nhưng virtual column
 " (và char index) luôn nhất quán. KHÔNG dùng byteidx()/col() để so sánh vị
-" trí cell ở đây; byteidx() chỉ dùng khi gọi matchaddpos() (xem
+" trí cell ở đây; byteidx() chỉ dùng khi tô highlight (xem
 " s:ExcelApplyCellStyles), vì đó là API duy nhất bắt buộc byte index.
 " ----------------------------------------------------------------------------
 function! s:ExcelCellRefAt(line, vcol) abort
-    if !exists('b:xlsx_cell_map') || empty(b:xlsx_cell_map)
-        return ''
-    endif
-    for l:item in b:xlsx_cell_map
-        let [l:line_no, l:char_start, l:char_end, l:cell_ref] = l:item
-        if l:line_no != a:line
-            continue
-        endif
+    for [l:char_start, l:char_end, l:cell_ref] in s:ExcelCellsOnLine(a:line)
         if a:vcol >= l:char_start && a:vcol <= l:char_end
             return l:cell_ref
         endif
     endfor
     return ''
+endfunction
+" b:xlsx_cells[i] = các ô [col_start, col_end, ref] của dòng buffer 2*i+2.
+function! s:ExcelCellsOnLine(line) abort
+    if a:line % 2 || a:line < 2
+        return []
+    endif
+    return get(get(b:, 'xlsx_cells', []), a:line / 2 - 1, [])
 endfunction
 " ----------------------------------------------------------------------------
 " s:ExcelCellAtCursor(): trả về địa chỉ cell Excel tại vị trí con trỏ hiện
@@ -301,14 +297,8 @@ function! s:ExcelCellsInVisualSelection(line1, line2) abort
 
     let l:refs = []
     let l:seen = {}
-    if !exists('b:xlsx_cell_map')
-        return l:refs
-    endif
-    for l:item in b:xlsx_cell_map
-        let [l:line_no, l:char_start, l:char_end, l:cell_ref] = l:item
-        if l:line_no < a:line1 || l:line_no > a:line2
-            continue
-        endif
+    for l:line_no in range(a:line1, a:line2)
+      for [l:char_start, l:char_end, l:cell_ref] in s:ExcelCellsOnLine(l:line_no)
 
         let l:in_range = 0
         if l:is_linewise
@@ -332,6 +322,7 @@ function! s:ExcelCellsInVisualSelection(line1, line2) abort
             let l:seen[l:cell_ref] = 1
             call add(l:refs, l:cell_ref)
         endif
+      endfor
     endfor
     return l:refs
 endfunction
@@ -384,117 +375,6 @@ function! s:ExcelResolveTargetCells(line1, line2) abort
     return [l:ref]
 endfunction
 " ----------------------------------------------------------------------------
-" s:ExcelParseStyleMeta(): tách khối @@STYLE@@...@@END@@,
-" @@CELLMAP@@...@@CELLMAPEND@@ và @@FORMULA@@...@@FORMULAEND@@ ra khỏi
-" output thô của binary excel.
-" Trả về [bang_ascii, danh_sach_style, danh_sach_cellmap, dict_formula].
-" - Mỗi phần tử style: [line, col_start, col_end, bold, italic, font_hex, bg_hex]
-" - Mỗi phần tử cellmap: [line, col_start, col_end, cell_ref]
-" - dict_formula: {cell_ref: formula_text} (formula_text có dấu "=" đầu)
-" với line/col_start/col_end/bold/italic đã convert sang Number.
-" ----------------------------------------------------------------------------
-function! s:ExcelParseStyleMeta(output) abort
-    let l:marker_idx = index(a:output, '@@STYLE@@')
-    if l:marker_idx == -1
-        return [a:output, [], [], {}]
-    endif
-    let l:table_lines = a:output[0 : l:marker_idx - 1]
-    " Tìm '@@END@@' chỉ trong phần SAU marker (tự cắt list trước khi index()
-    " để không phụ thuộc tham số {start} của index(), giữ tương thích rộng).
-    let l:after_marker = a:output[l:marker_idx + 1 :]
-    let l:end_idx_rel = index(l:after_marker, '@@END@@')
-    if l:end_idx_rel == -1
-        let l:style_lines = l:after_marker
-        let l:after_style_end = []
-    else
-        let l:style_lines = l:after_marker[0 : l:end_idx_rel - 1]
-        let l:after_style_end = l:after_marker[l:end_idx_rel + 1 :]
-    endif
-
-    let l:styles = []
-    for l:raw in l:style_lines
-        if empty(l:raw)
-            continue
-        endif
-        let l:parts = split(l:raw, "\t")
-        if len(l:parts) != 7
-            continue
-        endif
-        call add(l:styles, [
-                \ str2nr(l:parts[0]),
-                \ str2nr(l:parts[1]),
-                \ str2nr(l:parts[2]),
-                \ str2nr(l:parts[3]),
-                \ str2nr(l:parts[4]),
-                \ l:parts[5],
-                \ l:parts[6],
-                \ ])
-    endfor
-
-    " --- Parse khối @@CELLMAP@@...@@CELLMAPEND@@ (nếu có) ---
-    let l:cellmap = []
-    let l:after_cellmap_end = []
-    let l:cm_marker_idx = index(l:after_style_end, '@@CELLMAP@@')
-    if l:cm_marker_idx != -1
-        let l:after_cm_marker = l:after_style_end[l:cm_marker_idx + 1 :]
-        let l:cm_end_idx_rel = index(l:after_cm_marker, '@@CELLMAPEND@@')
-        let l:cellmap_lines = l:cm_end_idx_rel == -1
-                    \ ? l:after_cm_marker
-                    \ : l:after_cm_marker[0 : l:cm_end_idx_rel - 1]
-        let l:after_cellmap_end = l:cm_end_idx_rel == -1
-                    \ ? []
-                    \ : l:after_cm_marker[l:cm_end_idx_rel + 1 :]
-        for l:raw in l:cellmap_lines
-            if empty(l:raw)
-                continue
-            endif
-            let l:parts = split(l:raw, "\t")
-            if len(l:parts) != 4
-                continue
-            endif
-            call add(l:cellmap, [
-                    \ str2nr(l:parts[0]),
-                    \ str2nr(l:parts[1]),
-                    \ str2nr(l:parts[2]),
-                    \ l:parts[3],
-                    \ ])
-        endfor
-    endif
-
-    " --- Parse khối @@FORMULA@@...@@FORMULAEND@@ (nếu có) ---
-    " Dict cell_ref -> formula text (đã có dấu "=" đầu, vd "=SUM(A1:A4)"),
-    " dùng để hiển thị formula khi con trỏ đứng trên 1 cell (xem
-    " s:ExcelUpdateStatusCell / ExcelStatusLine).
-    let l:formulas = {}
-    let l:fm_marker_idx = index(l:after_cellmap_end, '@@FORMULA@@')
-    if l:fm_marker_idx != -1
-        let l:after_fm_marker = l:after_cellmap_end[l:fm_marker_idx + 1 :]
-        let l:fm_end_idx_rel = index(l:after_fm_marker, '@@FORMULAEND@@')
-        let l:formula_lines = l:fm_end_idx_rel == -1
-                    \ ? l:after_fm_marker
-                    \ : l:after_fm_marker[0 : l:fm_end_idx_rel - 1]
-        for l:raw in l:formula_lines
-            if empty(l:raw)
-                continue
-            endif
-            " Chỉ tách ở tab ĐẦU TIÊN (formula text về lý thuyết không nên
-            " chứa tab, nhưng phòng hờ vẫn an toàn hơn split() thường).
-            let l:tab_idx = stridx(l:raw, "\t")
-            if l:tab_idx == -1
-                continue
-            endif
-            let l:formulas[l:raw[0 : l:tab_idx - 1]] = l:raw[l:tab_idx + 1 :]
-        endfor
-    endif
-
-    " Loại bỏ dòng trống cuối bảng ASCII (giữa bảng và marker @@STYLE@@,
-    " println! của Rust luôn thêm 1 dòng trống sau bảng).
-    while !empty(l:table_lines) && l:table_lines[-1] ==# ''
-        call remove(l:table_lines, -1)
-    endwhile
-    return [l:table_lines, l:styles, l:cellmap, l:formulas]
-endfunction
-" ----------------------------------------------------------------------------
 " ExcelCmd(): hàm dùng chung để gọi binary excel với 1 mode
 " (open/save/sheets/...) cùng các tham số bổ sung, trả về output dạng list
 " các dòng (mỗi dòng 1 string), giống cách systemlist() hoạt động.
@@ -509,6 +389,8 @@ function! s:ExcelCmd(mode, ...) abort
     for arg in a:000
         let l:cmd .= ' ' . shellescape(arg)
     endfor
+    " Lệnh sửa file in lại bảng theo đúng mode hiển thị công thức hiện tại.
+    let $EXCEL_SHOW_FORMULAS = get(b:, 'xlsx_show_formulas', 0) ? '1' : '0'
     return systemlist(l:cmd)
 endfunction
 " ----------------------------------------------------------------------------
@@ -518,24 +400,42 @@ endfunction
 " Dùng chung cho ExcelOpen/ExcelSave/ExcelSheetOpen để tránh lặp code.
 " ----------------------------------------------------------------------------
 function! s:ExcelLoadIntoBuffer(raw_output) abort
-    let [l:table_lines, l:styles, l:cellmap, l:formulas] = s:ExcelParseStyleMeta(a:raw_output)
-    let b:xlsx_style_meta = l:styles
-    let b:xlsx_cell_map = l:cellmap
-    let b:xlsx_formula_map = l:formulas
+    " Không có metadata (binary cũ/lỗi) -> KHÔNG đụng buffer, tránh lần :w sau
+    " ghi đè file bằng bảng rỗng.
+    let l:marker = index(a:raw_output, '@@META@@')
+    if l:marker < 1
+        echoerr 'Unexpected output from excel binary (run :ExcelBuild): ' . join(a:raw_output[:5], ' ')
+        return 0
+    endif
+    let l:lines = a:raw_output[: l:marker - 1]
+    let l:meta = json_decode(a:raw_output[l:marker + 1])
+    let b:xlsx_style_meta = l:meta.style
+    let b:xlsx_cells = l:meta.cells
+    let b:xlsx_formula_map = l:meta.formulas
+    " Cập nhật tại chỗ: giữ nguyên con trỏ và vị trí cuộn.
     setlocal modifiable
-    silent %delete _
-    call setline(1, l:table_lines)
+    let l:view = winsaveview()
+    " Mỗi lần nạp XOÁ undo: `u` quay về bảng cũ (trước khi lưu/merge/đổi sheet)
+    " rồi :w sẽ ghi đè sheet khác, mất công thức hoặc lệch cột. setline luôn
+    " chạy (kể cả khi text không đổi) để undo chắc chắn bị xoá.
+    let l:undolevels = &l:undolevels
+    setlocal undolevels=-1
+    call setline(1, l:lines)
+    if line('$') > len(l:lines)
+        silent call deletebufline('%', len(l:lines) + 1, '$')
+    endif
+    let &l:undolevels = l:undolevels
+    call winrestview(l:view)
     call ExcelSetupHighlight()
     call s:ExcelUpdateStatusCell()
+    return 1
 endfunction
 " ----------------------------------------------------------------------------
 " s:ExcelReloadBuffer(sheet): gọi binary excel với mode 'open' cho sheet
 " `sheet`, TỰ ĐỘNG kèm flag hiện công thức nếu b:xlsx_show_formulas đang
 " bật (xem ExcelShowFormula()), rồi nạp kết quả vào buffer. Dùng CHUNG cho
-" MỌI nơi cần "đã ghi file xong, giờ load lại để hiển thị bản chuẩn"
-" (ExcelOpen, ExcelSave, ExcelSheetOpen, sau khi setbg/bold/merge/
-" unmerge/applyformula...) — gom 1 chỗ để flag show-formula luôn được áp
-" dụng nhất quán ở mọi điểm reload, không phải sửa rải rác từng hàm.
+" ExcelOpen/ExcelSheetOpen/ExcelShowFormula. Lệnh sửa file không đi qua đây
+" mà dùng output của chính lệnh đó (s:ExcelEdit), env EXCEL_SHOW_FORMULAS.
 " Trả về 1 nếu thành công, 0 nếu lỗi (đã echoerr nội dung lỗi từ binary).
 " ----------------------------------------------------------------------------
 function! s:ExcelReloadBuffer(sheet) abort
@@ -545,7 +445,30 @@ function! s:ExcelReloadBuffer(sheet) abort
         echoerr join(l:output, "\n")
         return 0
     endif
-    call s:ExcelLoadIntoBuffer(l:output)
+    return s:ExcelLoadIntoBuffer(l:output)
+endfunction
+" Lệnh sửa thẳng file: binary ghi rồi in bảng mới trong cùng 1 process.
+function! s:ExcelEdit(mode, ...) abort
+    if !s:ExcelClean()
+        return 0
+    endif
+    let l:output = call('s:ExcelCmd', [a:mode] + a:000 + [b:xlsx_sheet])
+    if v:shell_error
+        echoerr join(l:output, "\n")
+        return 0
+    endif
+    if !s:ExcelLoadIntoBuffer(l:output)
+        return 0
+    endif
+    set nomodified
+    return 1
+endfunction
+" Các lệnh nạp lại bảng từ file sẽ làm mất phần đang sửa trong buffer.
+function! s:ExcelClean() abort
+    if &modified
+        echoerr 'Unsaved changes; :w first'
+        return 0
+    endif
     return 1
 endfunction
 " ----------------------------------------------------------------------------
@@ -583,26 +506,26 @@ function! ExcelStatusLine() abort
 endfunction
 " ----------------------------------------------------------------------------
 " ExcelGoto(ref): nhảy con trỏ đến ô có địa chỉ Excel `ref` (vd "B3"). Tra
-" trong b:xlsx_cell_map (tìm entry đầu tiên có cell_ref khớp) để biết
+" trong b:xlsx_cells (tìm entry đầu tiên có cell_ref khớp) để biết
 " line/char_start trong buffer, rồi cursor() đến đó. Báo lỗi nếu không tìm
 " thấy (ô ngoài phạm vi hiển thị hiện tại).
 " ----------------------------------------------------------------------------
 function! ExcelGoto(ref) abort
-    if !exists('b:xlsx_cell_map')
+    if !exists('b:xlsx_cells')
         echoerr 'This buffer is not an Excel file'
         return
     endif
     let l:target = toupper(trim(a:ref))
-    for l:item in b:xlsx_cell_map
-        let [l:line_no, l:char_start, l:char_end, l:cell_ref] = l:item
-        if l:cell_ref ==# l:target
-            " Convert char-index -> byte-index để cursor() đứng đúng vị trí
-            " trên dòng có ký tự nhiều byte (tiếng Việt).
-            let l:text = getline(l:line_no)
-            let l:byte_col = byteidx(l:text, l:char_start - 1) + 1
-            call cursor(l:line_no, l:byte_col)
-            return
-        endif
+    for l:i in range(len(b:xlsx_cells))
+        for [l:char_start, l:char_end, l:cell_ref] in b:xlsx_cells[l:i]
+            if l:cell_ref ==# l:target
+                " Convert char-index -> byte-index để cursor() đứng đúng vị trí
+                " trên dòng có ký tự nhiều byte (tiếng Việt).
+                let l:line = l:i * 2 + 2
+                call cursor(l:line, byteidx(getline(l:line), l:char_start - 1) + 1)
+                return
+            endif
+        endfor
     endfor
     echoerr 'Cell not found: ' . a:ref
 endfunction
@@ -611,19 +534,13 @@ endfunction
 " ref khả dụng trong cellmap hiện tại.
 " ----------------------------------------------------------------------------
 function! ExcelGotoComplete(A, L, P) abort
-    if !exists('b:xlsx_cell_map')
-        return []
-    endif
-    let l:refs = []
-    let l:seen = {}
-    for l:item in b:xlsx_cell_map
-        let l:ref = l:item[3]
-        if !has_key(l:seen, l:ref)
-            let l:seen[l:ref] = 1
-            call add(l:refs, l:ref)
-        endif
+    let l:refs = {}
+    for l:row in get(b:, 'xlsx_cells', [])
+        for l:cell in l:row
+            let l:refs[l:cell[2]] = 1
+        endfor
     endfor
-    return filter(l:refs, 'v:val =~? "^" . a:A')
+    return sort(filter(keys(l:refs), 'v:val =~? "^" . a:A'))
 endfunction
 " ----------------------------------------------------------------------------
 " ExcelSheetComplete(): hàm completion dùng cho các command có
@@ -663,11 +580,18 @@ endfunction
 " ----------------------------------------------------------------------------
 " ExcelOpen(): đọc file .xlsx qua binary excel, hiển thị nội dung dạng bảng text trong buffer hiện tại
 " ----------------------------------------------------------------------------
+" Khoá buffer trước khi nạp: nếu mở lỗi, :w không thể ghi đè file bằng
+" buffer rỗng. Chỉ mở khoá khi nạp thành công.
+function! s:ExcelLock() abort
+    setlocal buftype=nofile noswapfile nomodifiable
+    augroup ExcelBuffer
+        autocmd! * <buffer>
+    augroup END
+endfunction
 function! ExcelOpen()
-    " Tránh gọi đệ quy (vì hàm này có thể tự gọi lại buffer khi reload)
-    if exists('b:xlsx_buffer')
-        return
-    endif
+    call s:ExcelLock()
+    " Không chặn gọi lại: :e / :e! phải nạp lại bảng, nếu không buffer rỗng
+    " và :w sẽ xoá trắng sheet.
 	if !s:EnsureBuilt()
     	echoerr 'Build failed'
     	return
@@ -702,7 +626,7 @@ function! ExcelOpen()
     " - bufhidden=hide: ẩn buffer khi đóng tab/window thay vì xoá hẳn
     " - noswapfile: không tạo swap file (vì đây là buffer "ảo")
     " - filetype=excel: để áp dụng highlight/ftplugin riêng cho Excel
-    setlocal buftype=acwrite
+    setlocal buftype=acwrite modifiable noreadonly
     setlocal bufhidden=hide
     setlocal noswapfile
     setlocal filetype=excel
@@ -714,7 +638,7 @@ function! ExcelOpen()
     " để Vim ghi buffer ra file theo cách thông thường
     augroup ExcelBuffer
         autocmd! * <buffer>
-        autocmd BufWriteCmd <buffer> call ExcelSave()
+        autocmd BufWriteCmd <buffer> call ExcelSave(expand('<amatch>'))
         " Cập nhật cache địa chỉ ô khi con trỏ di chuyển — statusline sẽ
         " lấy giá trị này (qua ExcelStatusLine) thay vì tính lại mỗi lần
         " redraw, tránh overhead nếu cellmap lớn.
@@ -725,37 +649,50 @@ function! ExcelOpen()
 endfunction
 " ----------------------------------------------------------------------------
 " ExcelSave(): lưu nội dung buffer (dạng bảng text) trở lại thành file .xlsx
-" thông qua binary excel, sau đó load lại để hiển thị bản đã format chuẩn
+" thông qua binary excel; buffer được cập nhật tại chỗ
 " ----------------------------------------------------------------------------
-function! ExcelSave()
+function! ExcelSave(...)
+    if !exists('b:xlsx_file')
+        echoerr 'This buffer is not an Excel file'
+        return
+    endif
+    " :w other.xlsx -> ghi sang file khác, buffer vẫn gắn với file gốc.
+    let l:target = a:0 && !empty(a:1) ? fnamemodify(a:1, ':p') : b:xlsx_file
+    let l:other = resolve(l:target) !=# resolve(b:xlsx_file)
+    if l:other
+        if filereadable(l:target) && !v:cmdbang
+            echoerr 'File exists (add ! to override): ' . l:target
+            return
+        endif
+        if writefile(readfile(b:xlsx_file, 'b'), l:target, 'b') != 0
+            echoerr 'Cannot write ' . l:target
+            return
+        endif
+    endif
     " Tạo file tạm để chứa nội dung hiện tại của buffer
     let l:tmp = tempname()
-    call writefile(
-                \ getline(1, '$'),
-                \ l:tmp
-                \ )
-    " Gọi binary excel với lệnh 'save': đọc file tạm (dạng bảng text)
-    " và ghi đè vào file .xlsx gốc
-    let l:result = s:ExcelCmd(
-            \ 'save',
-            \ l:tmp,
-            \ b:xlsx_sheet
-            \ )
-    " Xoá file tạm ngay sau khi dùng xong, không cần giữ lại
+    call writefile(getline(1, '$'), l:tmp)
+    let l:origin = b:xlsx_file
+    let b:xlsx_file = l:target
+    " binary ghi file và in luôn bảng mới -> 1 process, không mở lại
+    let l:result = s:ExcelCmd('save', l:tmp, b:xlsx_sheet)
+    let l:failed = v:shell_error
+    let b:xlsx_file = l:origin
     call delete(l:tmp)
-    " Nếu lưu lỗi thì báo lỗi và dừng (không reload lại buffer)
-    if v:shell_error
+    if l:failed
         echoerr join(l:result, "\n")
         return
     endif
-    " Sau khi lưu thành công, đọc lại file .xlsx để cập nhật buffer
-    " với nội dung đã được excel format/chuẩn hoá lại (căn cột, v.v.)
-    if !s:ExcelReloadBuffer(b:xlsx_sheet)
+    if l:other
+        echo 'Written: ' . l:target
+        return
+    endif
+    if !s:ExcelLoadIntoBuffer(l:result)
         return
     endif
     " Đánh dấu lại buffer là "đã lưu, không còn thay đổi"
     set nomodified
-    echo 'Excel saved & reformatted'
+    echo 'Excel saved'
 endfunction
 " ----------------------------------------------------------------------------
 " ExcelSheets(): liệt kê tên tất cả các sheet trong file .xlsx hiện tại
@@ -770,24 +707,30 @@ endfunction
 " ExcelSheetOpen(): chuyển buffer hiện tại sang hiển thị 1 sheet khác
 " ----------------------------------------------------------------------------
 function! ExcelSheetOpen(sheet)
-    if &modified
-        set nomodified
-    endif
-    let b:xlsx_sheet = a:sheet
-    if !s:ExcelReloadBuffer(a:sheet)
+    if !s:ExcelClean()
         return
     endif
+    let l:previous = b:xlsx_sheet
+    let b:xlsx_sheet = a:sheet
+    if !s:ExcelReloadBuffer(a:sheet)
+        let b:xlsx_sheet = l:previous
+        return
+    endif
+    call cursor(1, 1)
     set nomodified
 endfunction
 " ----------------------------------------------------------------------------
 " ExcelSheetAdd(): tạo 1 sheet mới và chuyển buffer sang hiển thị sheet đó
 " ----------------------------------------------------------------------------
 function! ExcelSheetAdd(sheet)
-    call s:ExcelCmd(
-                \ 'addsheet',
-                \ a:sheet
-                \ )
-    let b:xlsx_sheet = a:sheet
+    if !s:ExcelClean()
+        return
+    endif
+    let l:result = s:ExcelCmd('addsheet', a:sheet)
+    if v:shell_error
+        echoerr join(l:result, "\n")
+        return
+    endif
     call ExcelSheetOpen(a:sheet)
     echo 'Sheet created: ' . a:sheet
 endfunction
@@ -795,6 +738,9 @@ endfunction
 " ExcelSheetRename(): hiển thị menu chọn sheet rồi đổi tên sheet đó
 " ----------------------------------------------------------------------------
 function! ExcelSheetRename() abort
+    if !s:ExcelClean()
+        return
+    endif
     let l:sheets = s:ExcelCmd('sheets')
     if empty(l:sheets)
         echoerr 'No sheets found'
@@ -839,6 +785,9 @@ endfunction
 " đầu tiên còn lại (nếu có)
 " ----------------------------------------------------------------------------
 function! ExcelSheetDelete(sheet)
+    if !s:ExcelClean()
+        return
+    endif
     if confirm(
                 \ 'Delete sheet "' . a:sheet . '" ?',
                 \ "&Yes\n&No",
@@ -846,10 +795,11 @@ function! ExcelSheetDelete(sheet)
                 \ ) != 1
         return
     endif
-    call s:ExcelCmd(
-                \ 'delsheet',
-                \ a:sheet
-                \ )
+    let l:result = s:ExcelCmd('delsheet', a:sheet)
+    if v:shell_error
+        echoerr join(l:result, "\n")
+        return
+    endif
     let l:sheets = s:ExcelCmd('sheets')
     if !empty(l:sheets)
         call ExcelSheetOpen(l:sheets[0])
@@ -878,18 +828,9 @@ function! s:ExcelRunStyleCmd(mode, cell_refs, extra_arg) abort
         return 0
     endif
     let l:joined = join(a:cell_refs, ',')
-    let l:result = a:extra_arg ==# ''
-                \ ? s:ExcelCmd(a:mode, l:joined, b:xlsx_sheet)
-                \ : s:ExcelCmd(a:mode, l:joined, a:extra_arg, b:xlsx_sheet)
-    if v:shell_error
-        echoerr join(l:result, "\n")
-        return 0
-    endif
-    if !s:ExcelReloadBuffer(b:xlsx_sheet)
-        return 0
-    endif
-    set nomodified
-    return 1
+    return a:extra_arg ==# ''
+                \ ? s:ExcelEdit(a:mode, l:joined)
+                \ : s:ExcelEdit(a:mode, l:joined, a:extra_arg)
 endfunction
 " ----------------------------------------------------------------------------
 " ExcelSetBg([color]): đổi màu nền cho cell tại con trỏ (Normal mode) hoặc
@@ -1022,15 +963,9 @@ function! ExcelMerge(line1, line2) abort
         echoerr 'Could not determine merge range'
         return
     endif
-    let l:result = s:ExcelCmd('merge', l:bbox, b:xlsx_sheet)
-    if v:shell_error
-        echoerr join(l:result, "\n")
+    if !s:ExcelEdit('merge', l:bbox)
         return
     endif
-    if !s:ExcelReloadBuffer(b:xlsx_sheet)
-        return
-    endif
-    set nomodified
     echo 'Merged range: ' . l:bbox
 endfunction
 " ----------------------------------------------------------------------------
@@ -1046,15 +981,9 @@ function! ExcelUnmerge(line1, line2) abort
     " Với unmerge, ta truyền bounding box (nếu nhiều cell) hoặc cell đơn —
     " binary tự tìm và bỏ mọi merge giao với input đó.
     let l:input = len(l:refs) == 1 ? l:refs[0] : s:ExcelBoundingBoxRef(l:refs)
-    let l:result = s:ExcelCmd('unmerge', l:input, b:xlsx_sheet)
-    if v:shell_error
-        echoerr join(l:result, "\n")
+    if !s:ExcelEdit('unmerge', l:input)
         return
     endif
-    if !s:ExcelReloadBuffer(b:xlsx_sheet)
-        return
-    endif
-    set nomodified
     echo 'Unmerged: ' . l:input
 endfunction
 " ----------------------------------------------------------------------------
@@ -1073,6 +1002,9 @@ endfunction
 function! ExcelShowFormula() abort
     if !exists('b:xlsx_file')
         echoerr 'This buffer is not an Excel file'
+        return
+    endif
+    if !s:ExcelClean()
         return
     endif
     let b:xlsx_show_formulas = !get(b:, 'xlsx_show_formulas', 0)
@@ -1106,15 +1038,9 @@ function! ExcelApplyFormula(line1, line2) abort
         echoerr 'Cần Visual chọn ít nhất 2 ô: ô đầu (có công thức mẫu) + các ô áp dụng theo'
         return
     endif
-    let l:result = s:ExcelCmd('applyformula', join(l:refs, ','), b:xlsx_sheet)
-    if v:shell_error
-        echoerr join(l:result, "\n")
+    if !s:ExcelEdit('applyformula', join(l:refs, ','))
         return
     endif
-    if !s:ExcelReloadBuffer(b:xlsx_sheet)
-        return
-    endif
-    set nomodified
     echo 'Applied formula from ' . l:refs[0] . ' to ' . (len(l:refs) - 1) . ' cell(s)'
 endfunction
 " ----------------------------------------------------------------------------

@@ -397,106 +397,76 @@ fn cmd_open(path: &str, sheet_name: Option<&str>, show_formulas: bool) -> AppRes
 fn print_table_with_style_metadata(sheet: &model::SheetData) {
     let (display_rows, coords_rows, vmerge_below, col_spans) = display::build_display_rows_full(sheet);
     let (text, spans, full_spans) = table::render_with_spans(&display_rows, &coords_rows, &col_spans, &vmerge_below);
-    println!("{text}");
 
-    println!("@@STYLE@@");
-    for (row_idx, (coord_row, span_row)) in coords_rows.iter().zip(spans.iter()).enumerate() {
+    let mut style = Vec::new();
+    let mut cells = Vec::new();
+    for (row_idx, coord_row) in coords_rows.iter().enumerate() {
         let buffer_line = row_idx * 2 + 2;
-        for ((row, col), (start, end)) in coord_row.iter().zip(span_row.iter()) {
+        let mut line = Vec::new();
+        for (i, (row, col)) in coord_row.iter().enumerate() {
             let (tl_row, tl_col) = display::merge_top_left(&sheet.merges, *row, *col);
-            let style = sheet.get_style(tl_row, tl_col);
-            if !style.bold && !style.italic && style.font_color.is_none() && style.bg_color.is_none() {
+            let (start, end) = full_spans[row_idx][i];
+            let end_incl = if end > start { end - 1 } else { start };
+            line.push(format!("[{start},{end_incl},\"{}\"]", coord::col_row_to_ref(tl_col, tl_row)));
+
+            let s = sheet.get_style(tl_row, tl_col);
+            if !s.bold && !s.italic && s.font_color.is_none() && s.bg_color.is_none() {
                 continue;
             }
-            let font_hex = style.font_color.map(|c| c.to_hex()).unwrap_or_else(|| "-".to_string());
-            let bg_hex = style.bg_color.map(|c| c.to_hex()).unwrap_or_else(|| "-".to_string());
-            // Cell rỗng (end<=start): không có ký tự nội dung để highlight,
-            // nhưng vẫn cần hiển thị màu nền — highlight đúng 1 ký tự
-            // padding (space) tại vị trí start để background vẫn thấy được.
-            let end_incl = if *end > *start { *end - 1 } else { *start };
-            println!(
-                "{buffer_line}\t{start}\t{end_incl}\t{bold}\t{italic}\t{font_hex}\t{bg_hex}",
-                bold = style.bold as u8,
-                italic = style.italic as u8,
-            );
+            let hex = |c: Option<Rgb>| c.map(|c| c.to_hex()).unwrap_or_else(|| "-".to_string());
+            // Cell rỗng: tô 1 ký tự padding để vẫn thấy màu nền.
+            let (start, end) = spans[row_idx][i];
+            let end_incl = if end > start { end - 1 } else { start };
+            style.push(format!(
+                "[{buffer_line},{start},{end_incl},{},{},\"{}\",\"{}\"]",
+                s.bold as u8,
+                s.italic as u8,
+                hex(s.font_color),
+                hex(s.bg_color)
+            ));
         }
+        cells.push(format!("[{}]", line.join(",")));
     }
-    println!("@@END@@");
+    let formulas: Vec<String> = sheet
+        .formulas
+        .iter()
+        .map(|(&(row, col), f)| {
+            format!("\"{}\":{}", coord::col_row_to_ref(col, row), json_string(&format!("={f}")))
+        })
+        .collect();
 
-    println!("@@CELLMAP@@");
-    // Dùng full_spans (vị trí của TOÀN cell, bao gồm padding) để Vim biết
-    // cell merge ngang "phủ" tới đâu trên dòng — quan trọng cho Visual block
-    // select dọc: khi user Ctrl-V chọn 1 cột, các cell merge ngang chứa cột
-    // đó (vd A1 trong merge A1:D1) phải được include vào selection.
-    for (row_idx, (coord_row, full_span_row)) in coords_rows.iter().zip(full_spans.iter()).enumerate() {
-        let buffer_line = row_idx * 2 + 2;
-        for ((row, col), (full_start, full_end)) in coord_row.iter().zip(full_span_row.iter()) {
-            let (tl_row, tl_col) = display::merge_top_left(&sheet.merges, *row, *col);
-            let cell_ref = coord::col_row_to_ref(tl_col, tl_row);
-            let end_incl = if *full_end > *full_start { *full_end - 1 } else { *full_start };
-            println!("{buffer_line}\t{full_start}\t{end_incl}\t{cell_ref}");
-        }
-    }
-    println!("@@CELLMAPEND@@");
-
-    // 3. @@FORMULA@@: map cell_ref -> formula text (kèm dấu "=" đầu, để
-    //    Vim hiển thị y như formula bar của Excel) — dùng cho:
-    //    - Vim tra cứu "ô đang ở vị trí cursor có công thức gì" (hover).
-    //    Format mỗi dòng: <cell_ref>\t=<formula_text>
-    println!("@@FORMULA@@");
-    for (&(row, col), formula) in &sheet.formulas {
-        let cell_ref = coord::col_row_to_ref(col, row);
-        // Thoát tab/newline trong formula text (hiếm gặp, nhưng an toàn)
-        // để không phá vỡ format 1-dòng-1-formula khi Vim split("\t").
-        let safe_formula = formula.replace('\t', " ").replace('\n', " ");
-        println!("{cell_ref}\t={safe_formula}");
-    }
-    println!("@@FORMULAEND@@");
+    // Bảng ASCII, marker, rồi 1 dòng JSON (Vim json_decode, nhanh hơn split).
+    println!("{text}");
+    println!("@@META@@");
+    println!(
+        "{{\"style\":[{}],\"cells\":[{}],\"formulas\":{{{}}}}}",
+        style.join(","),
+        cells.join(","),
+        formulas.join(",")
+    );
 }
 
-fn cmd_save(path: &str, txt_file: &str, sheet_name: Option<&str>) -> AppResult<()> {
-    ensure_workbook(path)?;
-    let mut archive = open_archive(path)?;
-    let entries = load_sheet_entries(&mut archive)?;
-    let target = find_sheet(&entries, sheet_name)?.clone();
-    let shared = load_shared_strings(&mut archive)?;
-    let styles = load_styles(&mut archive)?;
-
-    let sheet_xml = xlsx_read::read_zip_entry(&mut archive, &target.path)?;
-    let original_sheet = xlsx_read::parse_sheet_xml(&sheet_xml, &shared, &styles)?;
-
-    let txt_content = fs::read_to_string(txt_file)
-        .map_err(|e| AppError(format!("Cannot read txt_file {txt_file}: {e}")))?;
-    let lines: Vec<String> = txt_content.lines().map(|s| s.to_string()).collect();
-
-    let new_sheet = save_logic::apply_ascii_table(&original_sheet, &lines)?;
-    let new_sheet_xml = xlsx_write::render_sheet_xml(&new_sheet)?;
-
-    // Nếu user đã thêm style mới (qua setbg) chưa tồn tại trong styles.xml
-    // gốc, đồng bộ lại styles.xml để index s="N" mới ghi trong sheet XML
-    // có entry tương ứng. Style cũ giữ nguyên bytes-for-bytes.
-    let original_styles_xml = xlsx_read::read_zip_entry(&mut archive, "xl/styles.xml").ok();
-    let synced_styles_xml = xlsx_write::sync_styles_xml(original_styles_xml.as_deref(), &new_sheet.styles)?;
-
-    let mut replacements: Vec<(&str, Vec<u8>)> = vec![(target.path.as_str(), new_sheet_xml)];
-    if let Some(new_styles_xml) = synced_styles_xml {
-        replacements.push(("xl/styles.xml", new_styles_xml));
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push(' '),
+            _ => out.push(c),
+        }
     }
-
-    let new_xlsx_bytes = xlsx_write::write_xlsx_replacing_entries(&mut archive, &replacements)?;
-
-    atomic_write(path, &new_xlsx_bytes)?;
-    Ok(())
+    out.push('"');
+    out
 }
 
-/// Áp dụng 1 style action (đổi màu nền/màu chữ/đảo bold/đảo italic) cho 1
-/// cell hoặc 1 vùng (range, ví dụ "B2:D5") trong sheet, rồi ghi lại file.
-/// Dùng chung cho cả 4 lệnh Vim :ExcelSetBg/:ExcelSetFg/:ExcelBold/:ExcelItalic.
-fn cmd_apply_style(
+/// Nạp 1 sheet, cho `edit` sửa, ghi file rồi in bảng mới (1 process).
+fn edit_sheet(
     path: &str,
-    range_ref: &str,
-    action: StyleAction,
     sheet_name: Option<&str>,
+    edit: impl FnOnce(model::SheetData) -> AppResult<model::SheetData>,
 ) -> AppResult<()> {
     ensure_workbook(path)?;
     let mut archive = open_archive(path)?;
@@ -504,27 +474,107 @@ fn cmd_apply_style(
     let target = find_sheet(&entries, sheet_name)?.clone();
     let shared = load_shared_strings(&mut archive)?;
     let styles = load_styles(&mut archive)?;
-
     let sheet_xml = xlsx_read::read_zip_entry(&mut archive, &target.path)?;
-    let mut sheet = xlsx_read::parse_sheet_xml(&sheet_xml, &shared, &styles)?;
+    let original = xlsx_read::parse_sheet_xml(&sheet_xml, &shared, &styles)?;
+    let unchanged_xml = xlsx_write::render_sheet_xml(&original)?;
+    let formulas_before: Vec<(u32, u32)> = original.formulas.keys().copied().collect();
 
+    let sheet = edit(original)?;
+    let new_xml = xlsx_write::render_sheet_xml(&sheet)?;
+    let original_styles = xlsx_read::read_zip_entry(&mut archive, "xl/styles.xml").ok();
+    let new_styles = xlsx_write::sync_styles_xml(original_styles.as_deref(), &sheet.styles)?;
+
+    // Không có gì đổi -> không đụng file.
+    if new_xml != unchanged_xml || new_styles.is_some() {
+        let mut replacements: Vec<(&str, Vec<u8>)> = vec![(target.path.as_str(), new_xml)];
+        if let Some(x) = new_styles {
+            replacements.push(("xl/styles.xml", x));
+        }
+        // Bắt Excel tính lại khi mở (giá trị cache có thể đã cũ).
+        let workbook = String::from_utf8(xlsx_read::read_zip_entry(&mut archive, "xl/workbook.xml")?)?;
+        if let Some(x) = force_recalc(&workbook) {
+            replacements.push(("xl/workbook.xml", x.into_bytes()));
+        }
+        // calcChain trỏ tới ô không còn công thức sẽ làm Excel báo file lỗi.
+        let drop_calc_chain = !sheet.formulas.keys().copied().eq(formulas_before.into_iter());
+        let mut removals = Vec::new();
+        if drop_calc_chain {
+            removals.push("xl/calcChain.xml");
+        }
+        let has_styles = original_styles.is_some() || replacements.iter().any(|r| r.0 == "xl/styles.xml");
+        for (part, tag, root, styles_entry) in [
+            ("[Content_Types].xml", "<Override ", "</Types>",
+             "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"),
+            ("xl/_rels/workbook.xml.rels", "<Relationship ", "</Relationships>",
+             "<Relationship Id=\"rIdStyles\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"),
+        ] {
+            let Ok(bytes) = xlsx_read::read_zip_entry(&mut archive, part) else { continue };
+            let before = String::from_utf8(bytes)?;
+            let mut xml = before.clone();
+            if drop_calc_chain {
+                xml = drop_element(&xml, tag, "calcChain.xml").unwrap_or(xml);
+            }
+            // styles.xml phải được khai báo, nếu không Excel báo file lỗi.
+            if has_styles && !xml.contains("styles.xml") {
+                xml = xml.replacen(root, &format!("{styles_entry}{root}"), 1);
+            }
+            if xml != before {
+                replacements.push((part, xml.into_bytes()));
+            }
+        }
+        let bytes = xlsx_write::write_xlsx_replacing_entries(&mut archive, &replacements, &removals)?;
+        atomic_write(path, &bytes)?;
+    }
+    let show = std::env::var("EXCEL_SHOW_FORMULAS").is_ok_and(|v| v == "1");
+    cmd_open(path, Some(&target.name), show)
+}
+
+/// Xoá element self-closing bắt đầu bằng `tag` và chứa `needle`.
+fn drop_element(xml: &str, tag: &str, needle: &str) -> Option<String> {
+    let at = xml.find(needle)?;
+    let start = xml[..at].rfind(tag)?;
+    let end = at + xml[at..].find("/>")? + 2;
+    Some(format!("{}{}", &xml[..start], &xml[end..]))
+}
+
+fn force_recalc(workbook: &str) -> Option<String> {
+    if workbook.contains("fullCalcOnLoad") {
+        return None;
+    }
+    if workbook.contains("<calcPr") {
+        return Some(workbook.replacen("<calcPr", "<calcPr fullCalcOnLoad=\"1\"", 1));
+    }
+    // Theo thứ tự CT_Workbook, calcPr đứng sau element cuối cùng trong số này.
+    let after = ["</sheets>", "</functionGroups>", "</externalReferences>", "</definedNames>"]
+        .iter()
+        .filter_map(|t| workbook.find(t).map(|i| i + t.len()))
+        .max()?;
+    let mut out = workbook.to_string();
+    out.insert_str(after, "<calcPr fullCalcOnLoad=\"1\"/>");
+    Some(out)
+}
+
+fn cmd_save(path: &str, txt_file: &str, sheet_name: Option<&str>) -> AppResult<()> {
+    let txt = fs::read_to_string(txt_file)
+        .map_err(|e| AppError(format!("Cannot read txt_file {txt_file}: {e}")))?;
+    let lines: Vec<String> = txt.lines().map(str::to_string).collect();
+    edit_sheet(path, sheet_name, |original| save_logic::apply_ascii_table(&original, &lines))
+}
+
+/// Dùng chung cho :ExcelSetBg/:ExcelSetFg/:ExcelBold/:ExcelItalic.
+fn cmd_apply_style(
+    path: &str,
+    range_ref: &str,
+    action: StyleAction,
+    sheet_name: Option<&str>,
+) -> AppResult<()> {
     let coords = parse_cell_or_range(range_ref)?;
-    for (col, row) in coords {
-        action.apply(&mut sheet, row, col);
-    }
-
-    let new_sheet_xml = xlsx_write::render_sheet_xml(&sheet)?;
-    let original_styles_xml = xlsx_read::read_zip_entry(&mut archive, "xl/styles.xml").ok();
-    let synced_styles_xml = xlsx_write::sync_styles_xml(original_styles_xml.as_deref(), &sheet.styles)?;
-
-    let mut replacements: Vec<(&str, Vec<u8>)> = vec![(target.path.as_str(), new_sheet_xml)];
-    if let Some(new_styles_xml) = synced_styles_xml {
-        replacements.push(("xl/styles.xml", new_styles_xml));
-    }
-
-    let new_xlsx_bytes = xlsx_write::write_xlsx_replacing_entries(&mut archive, &replacements)?;
-    atomic_write(path, &new_xlsx_bytes)?;
-    Ok(())
+    edit_sheet(path, sheet_name, |mut sheet| {
+        for (col, row) in coords {
+            action.apply(&mut sheet, row, col);
+        }
+        Ok(sheet)
+    })
 }
 
 /// Tính bounding box của 1 chuỗi input range/list ("B2:D5" hoặc "B2,C3,D5"
@@ -551,73 +601,28 @@ fn parse_bounding_box(input: &str) -> AppResult<(u32, u32, u32, u32)> {
     Ok((min_r, min_c, max_r, max_c))
 }
 
-/// Gộp 1 vùng các ô (giống nút Merge Cells trong Excel). Vùng được truyền
-/// dưới dạng "B2:D5" hoặc danh sách comma-separated/range mix — sẽ tính
-/// bounding box bao trùm.
+/// Gộp 1 vùng ô (bounding box của input).
 fn cmd_merge(path: &str, range_ref: &str, sheet_name: Option<&str>) -> AppResult<()> {
-    ensure_workbook(path)?;
-    let mut archive = open_archive(path)?;
-    let entries = load_sheet_entries(&mut archive)?;
-    let target = find_sheet(&entries, sheet_name)?.clone();
-    let shared = load_shared_strings(&mut archive)?;
-    let styles = load_styles(&mut archive)?;
-
-    let sheet_xml = xlsx_read::read_zip_entry(&mut archive, &target.path)?;
-    let mut sheet = xlsx_read::parse_sheet_xml(&sheet_xml, &shared, &styles)?;
-
     let (min_r, min_c, max_r, max_c) = parse_bounding_box(range_ref)?;
-    if !sheet.add_merge(min_r, min_c, max_r, max_c) {
-        return Err(AppError(format!(
-            "Vùng không hợp lệ để gộp: {range_ref} (cần ít nhất 2 ô)"
-        )));
-    }
-
-    let new_sheet_xml = xlsx_write::render_sheet_xml(&sheet)?;
-    let original_styles_xml = xlsx_read::read_zip_entry(&mut archive, "xl/styles.xml").ok();
-    let synced_styles_xml = xlsx_write::sync_styles_xml(original_styles_xml.as_deref(), &sheet.styles)?;
-
-    let mut replacements: Vec<(&str, Vec<u8>)> = vec![(target.path.as_str(), new_sheet_xml)];
-    if let Some(new_styles_xml) = synced_styles_xml {
-        replacements.push(("xl/styles.xml", new_styles_xml));
-    }
-
-    let new_xlsx_bytes = xlsx_write::write_xlsx_replacing_entries(&mut archive, &replacements)?;
-    atomic_write(path, &new_xlsx_bytes)?;
-    Ok(())
+    edit_sheet(path, sheet_name, |mut sheet| {
+        if !sheet.add_merge(min_r, min_c, max_r, max_c) {
+            return Err(AppError(format!(
+                "Vùng không hợp lệ để gộp: {range_ref} (cần ít nhất 2 ô)"
+            )));
+        }
+        Ok(sheet)
+    })
 }
 
-/// Bỏ gộp mọi vùng merge giao với 1 cell hoặc 1 range cho trước. Nếu input
-/// là 1 cell đơn (ví dụ "B2"), tìm merge chứa cell đó. Nếu input là range
-/// ("B2:D5") hoặc list, bỏ mọi merge giao với bounding box.
+/// Bỏ gộp mọi vùng merge giao với cell/range.
 fn cmd_unmerge(path: &str, range_ref: &str, sheet_name: Option<&str>) -> AppResult<()> {
-    ensure_workbook(path)?;
-    let mut archive = open_archive(path)?;
-    let entries = load_sheet_entries(&mut archive)?;
-    let target = find_sheet(&entries, sheet_name)?.clone();
-    let shared = load_shared_strings(&mut archive)?;
-    let styles = load_styles(&mut archive)?;
-
-    let sheet_xml = xlsx_read::read_zip_entry(&mut archive, &target.path)?;
-    let mut sheet = xlsx_read::parse_sheet_xml(&sheet_xml, &shared, &styles)?;
-
     let (min_r, min_c, max_r, max_c) = parse_bounding_box(range_ref)?;
-    let removed = sheet.remove_merges_intersecting(min_r, min_c, max_r, max_c);
-    if removed == 0 {
-        return Err(AppError(format!("Không có vùng gộp nào trong {range_ref}")));
-    }
-
-    let new_sheet_xml = xlsx_write::render_sheet_xml(&sheet)?;
-    let original_styles_xml = xlsx_read::read_zip_entry(&mut archive, "xl/styles.xml").ok();
-    let synced_styles_xml = xlsx_write::sync_styles_xml(original_styles_xml.as_deref(), &sheet.styles)?;
-
-    let mut replacements: Vec<(&str, Vec<u8>)> = vec![(target.path.as_str(), new_sheet_xml)];
-    if let Some(new_styles_xml) = synced_styles_xml {
-        replacements.push(("xl/styles.xml", new_styles_xml));
-    }
-
-    let new_xlsx_bytes = xlsx_write::write_xlsx_replacing_entries(&mut archive, &replacements)?;
-    atomic_write(path, &new_xlsx_bytes)?;
-    Ok(())
+    edit_sheet(path, sheet_name, |mut sheet| {
+        if sheet.remove_merges_intersecting(min_r, min_c, max_r, max_c) == 0 {
+            return Err(AppError(format!("Không có vùng gộp nào trong {range_ref}")));
+        }
+        Ok(sheet)
+    })
 }
 
 /// Lệnh "Apply Formula" (:ExcelApplyFormula) — tương đương kéo fill handle
@@ -632,20 +637,11 @@ fn cmd_unmerge(path: &str, range_ref: &str, sheet_name: Option<&str>) -> AppResu
 /// sách luôn được coi là ô mẫu, parse_cell_or_range giữ đúng thứ tự liệt
 /// kê khi input không chứa ":").
 fn cmd_apply_formula(path: &str, cell_refs: &str, sheet_name: Option<&str>) -> AppResult<()> {
-    ensure_workbook(path)?;
-    let mut archive = open_archive(path)?;
-    let entries = load_sheet_entries(&mut archive)?;
-    let target = find_sheet(&entries, sheet_name)?.clone();
-    let shared = load_shared_strings(&mut archive)?;
-    let styles = load_styles(&mut archive)?;
-
-    let sheet_xml = xlsx_read::read_zip_entry(&mut archive, &target.path)?;
-    let mut sheet = xlsx_read::parse_sheet_xml(&sheet_xml, &shared, &styles)?;
-
     let coords = parse_cell_or_range(cell_refs)?;
     let &(anchor_col, anchor_row) = coords
         .first()
         .ok_or_else(|| AppError("Danh sách ô rỗng".to_string()))?;
+    edit_sheet(path, sheet_name, |mut sheet| {
     let anchor_formula = sheet
         .formulas
         .get(&(anchor_row, anchor_col))
@@ -665,19 +661,8 @@ fn cmd_apply_formula(path: &str, cell_refs: &str, sheet_name: Option<&str>) -> A
     }
 
     formula::evaluate_all(&mut sheet);
-
-    let new_sheet_xml = xlsx_write::render_sheet_xml(&sheet)?;
-    let original_styles_xml = xlsx_read::read_zip_entry(&mut archive, "xl/styles.xml").ok();
-    let synced_styles_xml = xlsx_write::sync_styles_xml(original_styles_xml.as_deref(), &sheet.styles)?;
-
-    let mut replacements: Vec<(&str, Vec<u8>)> = vec![(target.path.as_str(), new_sheet_xml)];
-    if let Some(new_styles_xml) = synced_styles_xml {
-        replacements.push(("xl/styles.xml", new_styles_xml));
-    }
-
-    let new_xlsx_bytes = xlsx_write::write_xlsx_replacing_entries(&mut archive, &replacements)?;
-    atomic_write(path, &new_xlsx_bytes)?;
-    Ok(())
+    Ok(sheet)
+    })
 }
 
 fn cmd_sheets(path: &str) -> AppResult<()> {

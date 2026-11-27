@@ -63,6 +63,20 @@ pub fn col_map_per_row(plan: &DisplayPlan, max_row: u32, max_col: u32) -> Vec<Ve
         .collect()
 }
 
+/// Giá trị ô -> text 1 dòng trong bảng ASCII (ngược lại: unescape_cell).
+pub fn escape_cell(v: &str) -> String {
+    escape_newlines(v).replace('|', "\\|")
+}
+
+pub fn escape_newlines(v: &str) -> String {
+    v.replace('\r', " ").replace('\n', " \\n ")
+}
+
+/// `text` đã được parse_ascii bỏ escape "\|".
+pub fn unescape_cell(text: &str) -> String {
+    text.replace(" \\n ", "\n").replace("\\n", "\n")
+}
+
 /// Giống `build_display_rows()` (đã gộp vào `build_display_rows_with_coords`)
 /// toạ độ (row, col) GỐC trong sheet của từng cell hiển thị — cần để tra
 /// style (CellStyle) đúng ô khi xuất metadata highlight cho Vim. Với cell bị
@@ -92,8 +106,7 @@ pub fn build_display_rows_with_coords(
                 display_row.push(String::new());
             } else {
                 let v = sheet.get(r, c).unwrap_or("");
-                let escaped = v.replace('\r', " ").replace('\n', " \\n ");
-                display_row.push(escaped);
+                display_row.push(escape_cell(v));
             }
         }
         display_rows.push(display_row);

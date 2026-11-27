@@ -54,6 +54,22 @@ pub struct CellStyle {
     pub italic: bool,
     pub font_color: Option<Rgb>,
     pub bg_color: Option<Rgb>,
+    /// Index cellXfs GỐC mà style này phái sinh từ đó: giữ number format,
+    /// viền, font name/size... khi chỉ đổi bold/italic/màu.
+    pub base: u32,
+}
+
+/// 1 <c> đúng như trong file gốc. Cell không đổi được ghi lại nguyên byte.
+#[derive(Debug, Clone, Default)]
+pub struct OrigCell {
+    pub value: String,
+    pub formula: Option<String>,
+    pub style: u32,
+    /// attribute t="..."
+    pub kind: Option<String>,
+    /// nhóm shared formula (si)
+    pub shared: Option<String>,
+    pub raw: String,
 }
 
 /// Một worksheet đã được parse: map (row, col) -> giá trị string hiển thị.
@@ -78,6 +94,11 @@ pub struct SheetData {
     /// (kết quả đã tính) — display.rs/table.rs không cần biết gì về
     /// formula cả, chúng chỉ đọc `cells` như bình thường.
     pub formulas: BTreeMap<(u32, u32), String>,
+    pub orig: BTreeMap<(u32, u32), OrigCell>,
+    /// Attribute của <row> (ht, hidden, s...), không gồm r/spans.
+    pub row_attrs: BTreeMap<u32, String>,
+    /// XML gốc của sheet; chỉ sheetData/mergeCells/dimension bị thay khi ghi.
+    pub source: Vec<u8>,
 }
 
 impl SheetData {
@@ -102,9 +123,9 @@ impl SheetData {
     /// Lấy CellStyle đã resolve của 1 cell (style mặc định nếu cell không
     /// có style riêng / style_id ngoài phạm vi `styles`).
     pub fn get_style(&self, row: u32, col: u32) -> CellStyle {
-        self.cell_style_id
-            .get(&(row, col))
-            .and_then(|&id| self.styles.get(id as usize))
+        let id = self.cell_style_id.get(&(row, col)).copied().unwrap_or(0);
+        self.styles
+            .get(id as usize)
             .cloned()
             .unwrap_or_default()
     }
@@ -133,43 +154,31 @@ impl SheetData {
         }
     }
 
-    /// Đặt màu nền cho 1 cell, giữ nguyên bold/italic/font_color hiện tại.
-    /// Truyền `None` để xoá màu nền (về lại mặc định "không tô màu").
+    /// Đổi style 1 cell, giữ các thuộc tính khác.
+    fn update_style(&mut self, row: u32, col: u32, change: impl FnOnce(&mut CellStyle)) {
+        self.expand_bounds(row, col);
+        let mut style = self.get_style(row, col);
+        change(&mut style);
+        let id = self.intern_style(style);
+        self.cell_style_id.insert((row, col), id);
+    }
+
+    /// `None` = bỏ màu nền.
     pub fn set_bg_color(&mut self, row: u32, col: u32, bg: Option<Rgb>) {
-        self.expand_bounds(row, col);
-        let mut style = self.get_style(row, col);
-        style.bg_color = bg;
-        let new_id = self.intern_style(style);
-        self.cell_style_id.insert((row, col), new_id);
+        self.update_style(row, col, |s| s.bg_color = bg);
     }
 
-    /// Đặt màu chữ cho 1 cell, giữ nguyên bold/italic/bg_color hiện tại.
-    /// Truyền `None` để xoá màu chữ (về lại mặc định "màu tự động/đen").
+    /// `None` = màu chữ mặc định.
     pub fn set_fg_color(&mut self, row: u32, col: u32, fg: Option<Rgb>) {
-        self.expand_bounds(row, col);
-        let mut style = self.get_style(row, col);
-        style.font_color = fg;
-        let new_id = self.intern_style(style);
-        self.cell_style_id.insert((row, col), new_id);
+        self.update_style(row, col, |s| s.font_color = fg);
     }
 
-    /// Đảo trạng thái bold của 1 cell (bật nếu đang tắt, tắt nếu đang bật),
-    /// giữ nguyên italic/màu chữ/màu nền hiện tại.
     pub fn toggle_bold(&mut self, row: u32, col: u32) {
-        self.expand_bounds(row, col);
-        let mut style = self.get_style(row, col);
-        style.bold = !style.bold;
-        let new_id = self.intern_style(style);
-        self.cell_style_id.insert((row, col), new_id);
+        self.update_style(row, col, |s| s.bold = !s.bold);
     }
 
-    /// Đảo trạng thái italic của 1 cell, giữ nguyên bold/màu chữ/màu nền.
     pub fn toggle_italic(&mut self, row: u32, col: u32) {
-        self.expand_bounds(row, col);
-        let mut style = self.get_style(row, col);
-        style.italic = !style.italic;
-        let new_id = self.intern_style(style);
-        self.cell_style_id.insert((row, col), new_id);
+        self.update_style(row, col, |s| s.italic = !s.italic);
     }
 
     /// Gộp 1 vùng (min_row..=max_row, min_col..=max_col) thành 1 ô — tương

@@ -11,15 +11,16 @@
 //! với xl/sharedStrings.xml (nguồn lỗi phổ biến nếu tính sai), Excel đọc loại
 //! này hoàn toàn bình thường, chỉ đổi nhẹ cách lưu trữ nội bộ.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, Write};
 
-use quick_xml::events::{BytesStart, BytesText, Event};
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::writer::Writer;
 use zip::write::FileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use crate::coord::col_row_to_ref;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::model::{CellStyle, SheetData};
 
 /// Escape ký tự đặc biệt XML trong text node. quick-xml's BytesText::new
@@ -58,195 +59,259 @@ fn formula_cached_type_and_value(value: &str) -> (Option<&'static str>, String) 
     }
 }
 
-/// Render lại 1 sheet XML hoàn toàn mới từ SheetData, dùng cấu trúc OOXML
-/// tối giản nhưng hợp lệ: <worksheet><sheetData><row><c>...</c></row></sheetData>
-/// <mergeCells>...</mergeCells></worksheet>
-///
-/// Style của từng cell ĐƯỢC giữ lại qua attribute `s="N"` (lấy từ
-/// `sheet.cell_style_id`), N là index vào `<cellXfs>` của xl/styles.xml.
-/// Việc đảm bảo styles.xml có đủ entry tại index N là trách nhiệm của
-/// `sync_styles_xml()` (gọi riêng, trước khi ghi sheet XML vào zip).
-pub fn render_sheet_xml(sheet: &SheetData) -> AppResult<Vec<u8>> {
-    let mut buf = Vec::new();
-    {
-        let mut w = Writer::new(&mut buf);
+const SKELETON: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><dimension ref=\"A1\"/><sheetData/></worksheet>";
 
-        w.write_event(Event::Decl(quick_xml::events::BytesDecl::new(
-            "1.0", Some("UTF-8"), Some("yes"),
-        )))?;
+/// Các element đứng SAU <mergeCells> theo schema CT_Worksheet.
+const AFTER_MERGES: &[&str] = &[
+    "phoneticPr", "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions",
+    "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties",
+    "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing", "legacyDrawingHF",
+    "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst",
+];
 
-        let mut root = BytesStart::new("worksheet");
-        root.push_attribute((
-            "xmlns",
-            "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
-        ));
-        w.write_event(Event::Start(root))?;
-
-        // <dimension ref="A1:F20"/>
-        let dim_ref = format!(
-            "A1:{}",
-            col_row_to_ref(sheet.max_col.max(1), sheet.max_row.max(1))
-        );
-        let mut dim = BytesStart::new("dimension");
-        dim.push_attribute(("ref", dim_ref.as_str()));
-        w.write_event(Event::Empty(dim))?;
-
-        // <sheetData>
-        w.write_event(Event::Start(BytesStart::new("sheetData")))?;
-
-        let max_row = sheet.max_row.max(1);
-        let max_col = sheet.max_col.max(1);
-
-        for row in 1..=max_row {
-            let mut row_tag = BytesStart::new("row");
-            let row_str = row.to_string();
-            row_tag.push_attribute(("r", row_str.as_str()));
-            w.write_event(Event::Start(row_tag))?;
-
-            for col in 1..=max_col {
-                let cell_ref = col_row_to_ref(col, row);
-                let style_id = sheet.cell_style_id.get(&(row, col)).copied();
-                match sheet.get(row, col) {
-                    None => {
-                        // Cell rỗng nhưng có style riêng (ví dụ chỉ tô màu nền,
-                        // chưa nhập text) -> vẫn cần ghi <c> để giữ style.
-                        if let Some(sid) = style_id {
-                            if sid != 0 {
-                                let mut c_tag = BytesStart::new("c");
-                                c_tag.push_attribute(("r", cell_ref.as_str()));
-                                let sid_str = sid.to_string();
-                                c_tag.push_attribute(("s", sid_str.as_str()));
-                                w.write_event(Event::Empty(c_tag))?;
-                            }
-                        }
-                    }
-                    Some(value) => {
-                        let mut c_tag = BytesStart::new("c");
-                        c_tag.push_attribute(("r", cell_ref.as_str()));
-                        let sid_str = style_id.unwrap_or(0).to_string();
-                        if style_id.unwrap_or(0) != 0 {
-                            c_tag.push_attribute(("s", sid_str.as_str()));
-                        }
-
-                        if let Some(formula) = sheet.formulas.get(&(row, col)) {
-                            // Cell có công thức: ghi <f>...</f><v>...</v>,
-                            // KHÔNG dùng inlineStr — Excel cần <v> đúng
-                            // kiểu (number/string/bool) để hiển thị ngay
-                            // khi mở file, trước khi tự tính lại công thức.
-                            let (t_attr, v_text) = formula_cached_type_and_value(value);
-                            if let Some(t) = t_attr {
-                                c_tag.push_attribute(("t", t));
-                            }
-                            w.write_event(Event::Start(c_tag))?;
-
-                            w.write_event(Event::Start(BytesStart::new("f")))?;
-                            w.write_event(Event::Text(BytesText::from_escaped(xml_escape_text(
-                                formula,
-                            ))))?;
-                            w.write_event(Event::End(quick_xml::events::BytesEnd::new("f")))?;
-
-                            w.write_event(Event::Start(BytesStart::new("v")))?;
-                            w.write_event(Event::Text(BytesText::from_escaped(xml_escape_text(
-                                &v_text,
-                            ))))?;
-                            w.write_event(Event::End(quick_xml::events::BytesEnd::new("v")))?;
-
-                            w.write_event(Event::End(quick_xml::events::BytesEnd::new("c")))?;
-                        } else {
-                            c_tag.push_attribute(("t", "inlineStr"));
-                            w.write_event(Event::Start(c_tag))?;
-
-                            w.write_event(Event::Start(BytesStart::new("is")))?;
-
-                            let mut t_tag = BytesStart::new("t");
-                            // Giữ khoảng trắng đầu/cuối nguyên vẹn nếu có.
-                            t_tag.push_attribute(("xml:space", "preserve"));
-                            w.write_event(Event::Start(t_tag))?;
-                            w.write_event(Event::Text(BytesText::from_escaped(xml_escape_text(
-                                value,
-                            ))))?;
-                            w.write_event(Event::End(quick_xml::events::BytesEnd::new("t")))?;
-
-                            w.write_event(Event::End(quick_xml::events::BytesEnd::new("is")))?;
-                            w.write_event(Event::End(quick_xml::events::BytesEnd::new("c")))?;
-                        }
-                    }
+/// Element con trực tiếp của root: (tên local, start, end).
+fn top_level(xml: &str) -> Vec<(String, usize, usize)> {
+    let mut reader = quick_xml::reader::Reader::from_str(xml);
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut open = (String::new(), 0usize);
+    loop {
+        let before = reader.buffer_position();
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if depth == 1 {
+                    open = (String::from_utf8_lossy(e.local_name().as_ref()).into_owned(), before);
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) if depth == 1 => out.push((
+                String::from_utf8_lossy(e.local_name().as_ref()).into_owned(),
+                before,
+                reader.buffer_position(),
+            )),
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 1 {
+                    out.push((open.0.clone(), open.1, reader.buffer_position()));
                 }
             }
-
-            w.write_event(Event::End(quick_xml::events::BytesEnd::new("row")))?;
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
         }
-
-        w.write_event(Event::End(quick_xml::events::BytesEnd::new("sheetData")))?;
-
-        // <mergeCells count="N">...</mergeCells>
-        if !sheet.merges.is_empty() {
-            let mut mc = BytesStart::new("mergeCells");
-            let count_str = sheet.merges.len().to_string();
-            mc.push_attribute(("count", count_str.as_str()));
-            w.write_event(Event::Start(mc))?;
-
-            for m in &sheet.merges {
-                let range = format!(
-                    "{}:{}",
-                    col_row_to_ref(m.min_col, m.min_row),
-                    col_row_to_ref(m.max_col, m.max_row)
-                );
-                let mut mc_cell = BytesStart::new("mergeCell");
-                mc_cell.push_attribute(("ref", range.as_str()));
-                w.write_event(Event::Empty(mc_cell))?;
-            }
-
-            w.write_event(Event::End(quick_xml::events::BytesEnd::new(
-                "mergeCells",
-            )))?;
-        }
-
-        w.write_event(Event::End(quick_xml::events::BytesEnd::new("worksheet")))?;
     }
-    Ok(buf)
+    out
 }
 
-/// Ghi lại toàn bộ file .xlsx vào bộ nhớ: copy mọi entry gốc, chỉ thay thế
-/// nội dung của các entry có trong `replacements`. Trả về bytes hoàn chỉnh
-/// của file .xlsx mới — caller chịu trách nhiệm ghi ra đĩa (atomic).
+fn looks_numeric(s: &str) -> bool {
+    // "007", SĐT, mã dài >15 chữ số -> giữ là chữ.
+    let t = s.strip_prefix('-').unwrap_or(s);
+    t.starts_with(|c: char| c.is_ascii_digit())
+        && !(t.len() > 1 && t.starts_with('0') && !t[1..].starts_with('.'))
+        && t.chars().filter(char::is_ascii_digit).count() <= 15
+        && t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c))
+        && s.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+fn cell_unchanged(sheet: &SheetData, key: (u32, u32)) -> bool {
+    sheet.orig.get(&key).is_some_and(|o| {
+        o.value == sheet.get(key.0, key.1).unwrap_or("")
+            && o.formula.as_ref() == sheet.formulas.get(&key)
+            && o.style == sheet.cell_style_id.get(&key).copied().unwrap_or(0)
+    })
+}
+
+/// Ref đang ghi trong raw XML của cell.
+fn raw_ref(raw: &str) -> &str {
+    raw.split_once(" r=\"").and_then(|(_, r)| r.split_once('"')).map(|(r, _)| r).unwrap_or("")
+}
+
+/// Sinh sheet XML: giữ nguyên XML gốc (cols, sheetViews, conditional format,
+/// hyperlinks...), chỉ thay dimension, sheetData, mergeCells. Cell không đổi
+/// ghi lại nguyên byte.
+pub fn render_sheet_xml(sheet: &SheetData) -> AppResult<Vec<u8>> {
+    let source = if sheet.source.is_empty() {
+        SKELETON.to_string()
+    } else {
+        String::from_utf8(sheet.source.clone())?
+    };
+    let parts = top_level(&source);
+    // Prefix namespace ("x:") nếu file dùng.
+    let p = parts
+        .iter()
+        .find(|k| k.0 == "sheetData")
+        .and_then(|k| source[k.1 + 1..k.2].split_once("sheetData"))
+        .map(|(p, _)| p.to_string())
+        .ok_or_else(|| AppError("sheetData not found in sheet XML".to_string()))?;
+
+    let keys: BTreeSet<(u32, u32)> = sheet
+        .cells
+        .keys()
+        .chain(sheet.cell_style_id.keys())
+        .chain(sheet.orig.keys())
+        .copied()
+        .collect();
+    let in_place = |key: (u32, u32)| {
+        cell_unchanged(sheet, key) && raw_ref(&sheet.orig[&key].raw) == col_row_to_ref(key.1, key.0)
+    };
+    // Shared formula: 1 thành viên đổi/dời -> cả nhóm ghi lại thành công thức thường.
+    let present: BTreeSet<&str> = sheet
+        .orig
+        .iter()
+        .filter(|(k, _)| in_place(**k))
+        .filter_map(|(_, o)| o.shared.as_deref())
+        .collect();
+    let mut broken: BTreeSet<&str> = sheet
+        .orig
+        .iter()
+        .filter(|(k, _)| !in_place(**k))
+        .filter_map(|(_, o)| o.shared.as_deref())
+        .collect();
+    // Master bị xoá hẳn thì không còn trong orig.
+    for si in &present {
+        let has_master = sheet
+            .orig
+            .values()
+            .any(|o| o.shared.as_deref() == Some(*si) && o.raw.contains(" ref=\""));
+        if !has_master {
+            broken.insert(si);
+        }
+    }
+
+    let mut rows: BTreeMap<u32, String> = sheet.row_attrs.keys().map(|&r| (r, String::new())).collect();
+    for key @ (row, col) in keys {
+        let cell_ref = col_row_to_ref(col, row);
+        let orig = sheet.orig.get(&key);
+        let xml = match orig {
+            Some(o) if cell_unchanged(sheet, key) && !o.shared.as_deref().is_some_and(|s| broken.contains(s)) => {
+                if raw_ref(&o.raw) == cell_ref {
+                    o.raw.clone()
+                } else if o.formula.is_none() && !o.raw.contains("f>") {
+                    o.raw.replacen(&format!(" r=\"{}\"", raw_ref(&o.raw)), &format!(" r=\"{cell_ref}\""), 1)
+                } else {
+                    new_cell(sheet, key, &cell_ref, &p)
+                }
+            }
+            _ => new_cell(sheet, key, &cell_ref, &p),
+        };
+        if !xml.is_empty() {
+            rows.entry(row).or_default().push_str(&xml);
+        }
+    }
+
+    let mut data = format!("<{p}sheetData>");
+    for (row, cells) in rows {
+        let attrs = sheet.row_attrs.get(&row).map(String::as_str).unwrap_or("");
+        data.push_str(&format!("<{p}row r=\"{row}\"{attrs}>{cells}</{p}row>"));
+    }
+    data.push_str(&format!("</{p}sheetData>"));
+
+    let mut merges = String::new();
+    if !sheet.merges.is_empty() {
+        merges = format!("<{p}mergeCells count=\"{}\">", sheet.merges.len());
+        for m in &sheet.merges {
+            merges.push_str(&format!(
+                "<{p}mergeCell ref=\"{}:{}\"/>",
+                col_row_to_ref(m.min_col, m.min_row),
+                col_row_to_ref(m.max_col, m.max_row)
+            ));
+        }
+        merges.push_str(&format!("</{p}mergeCells>"));
+    }
+    let dim = format!(
+        "<{p}dimension ref=\"A1:{}\"/>",
+        col_row_to_ref(sheet.max_col.max(1), sheet.max_row.max(1))
+    );
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let has_merges = parts.iter().any(|k| k.0 == "mergeCells");
+    for (name, a, b) in &parts {
+        match name.as_str() {
+            "dimension" => edits.push((*a, *b, dim.clone())),
+            "sheetData" => edits.push((*a, *b, data.clone())),
+            "mergeCells" => edits.push((*a, *b, merges.clone())),
+            _ => {}
+        }
+    }
+    if !has_merges && !merges.is_empty() {
+        let at = parts
+            .iter()
+            .find(|k| AFTER_MERGES.contains(&k.0.as_str()))
+            .map(|k| k.1)
+            .unwrap_or_else(|| source.rfind("</").unwrap_or(source.len()));
+        edits.push((at, at, merges));
+    }
+    edits.sort_by_key(|e| (e.0, e.1));
+    let mut out = source;
+    for (a, b, x) in edits.into_iter().rev() {
+        out.replace_range(a..b, &x);
+    }
+    Ok(out.into_bytes())
+}
+
+/// Ghi mới 1 cell: số là <v> số, TRUE/FALSE là boolean, còn lại inline string.
+fn new_cell(sheet: &SheetData, key: (u32, u32), cell_ref: &str, p: &str) -> String {
+    let style = sheet.cell_style_id.get(&key).copied().unwrap_or(0);
+    let s = if style != 0 { format!(" s=\"{style}\"") } else { String::new() };
+    let value = sheet.get(key.0, key.1).unwrap_or("");
+    if let Some(f) = sheet.formulas.get(&key) {
+        let (t, v) = formula_cached_type_and_value(value);
+        let t = t.map(|t| format!(" t=\"{t}\"")).unwrap_or_default();
+        return format!(
+            "<{p}c r=\"{cell_ref}\"{s}{t}><{p}f>{}</{p}f><{p}v>{}</{p}v></{p}c>",
+            xml_escape_text(f),
+            xml_escape_text(&v)
+        );
+    }
+    if value.is_empty() {
+        return if style != 0 { format!("<{p}c r=\"{cell_ref}\"{s}/>") } else { String::new() };
+    }
+    // Cell vốn là chữ dạng số ("10" nhập kiểu text) giữ nguyên kiểu chữ.
+    let was_text_number = sheet.orig.get(&key).is_some_and(|o| {
+        matches!(o.kind.as_deref(), Some("s") | Some("str")) && looks_numeric(&o.value)
+    });
+    // Nội dung không đổi (chỉ đổi style) thì giữ kiểu cũ.
+    let same_text = sheet.orig.get(&key).is_some_and(|o| {
+        o.value == value && matches!(o.kind.as_deref(), Some("s") | Some("str") | Some("inlineStr"))
+    });
+    let text = was_text_number || same_text;
+    if !text && looks_numeric(value) {
+        format!("<{p}c r=\"{cell_ref}\"{s}><{p}v>{value}</{p}v></{p}c>")
+    } else if !text && (value == "TRUE" || value == "FALSE") {
+        format!("<{p}c r=\"{cell_ref}\"{s} t=\"b\"><{p}v>{}</{p}v></{p}c>", (value == "TRUE") as u8)
+    } else {
+        format!(
+            "<{p}c r=\"{cell_ref}\"{s} t=\"inlineStr\"><{p}is><{p}t xml:space=\"preserve\">{}</{p}t></{p}is></{p}c>",
+            xml_escape_text(value)
+        )
+    }
+}
+
+/// Ghi lại .xlsx: entry không đổi copy nguyên byte nén (nhanh), entry trong
+/// `replacements` thay mới, entry trong `removals` bỏ đi.
 pub fn write_xlsx_replacing_entries<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     replacements: &[(&str, Vec<u8>)],
+    removals: &[&str],
 ) -> AppResult<Vec<u8>> {
     let mut out_buf = Vec::new();
     {
         let cursor = std::io::Cursor::new(&mut out_buf);
         let mut zw = ZipWriter::new(cursor);
-        let options = FileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-
-        let mut written: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
+            let entry = archive.by_index_raw(i)?;
             let name = entry.name().to_string();
-
-            zw.start_file(&name, options)?;
-            if let Some((path, bytes)) = replacements.iter().find(|(p, _)| **p == name) {
-                zw.write_all(bytes)?;
-                written.insert(path);
-            } else {
-                let mut buf = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut buf)?;
-                zw.write_all(&buf)?;
+            if removals.contains(&name.as_str()) || replacements.iter().any(|(p, _)| *p == name) {
+                continue;
             }
+            zw.raw_copy_file(entry)?;
         }
-
-        // Nếu 1 path trong replacements không tồn tại sẵn trong zip gốc
-        // (ví dụ file không có sharedStrings.xml/styles.xml) -> thêm mới.
         for (path, bytes) in replacements {
-            if !written.contains(*path) {
-                zw.start_file(*path, options)?;
-                zw.write_all(bytes)?;
-            }
+            zw.start_file(*path, options)?;
+            zw.write_all(bytes)?;
         }
-
         zw.finish()?;
     }
     Ok(out_buf)
@@ -284,51 +349,68 @@ pub fn sync_styles_xml(
     let mut writer = Writer::new(Vec::new());
     let mut buf = Vec::new();
 
-    // Đếm sẵn số font/fill hiện có để biết fontId/fillId mới sẽ bắt đầu từ đâu.
-    let existing_font_count = count_tag(&existing_xml, b"fonts", b"font")?;
+    let text = String::from_utf8_lossy(&existing_xml).into_owned();
+    let fonts = section_children(&text, "fonts");
+    let xfs = section_children(&text, "cellXfs");
     let existing_fill_count = count_tag(&existing_xml, b"fills", b"fill")?;
+    let existing_font_count = fonts.len();
 
-    let mut next_font_id = existing_font_count as u32;
-    let mut next_fill_id = existing_fill_count as u32;
-    // (font_id, fill_id) cho mỗi style mới, theo đúng thứ tự sẽ append vào cellXfs.
-    let mut new_xf_ids: Vec<(u32, u32)> = Vec::with_capacity(new_styles.len());
     let mut new_font_tags: Vec<String> = Vec::new();
     let mut new_fill_tags: Vec<String> = Vec::new();
+    let mut new_xf_tags: Vec<String> = Vec::new();
 
     for style in new_styles {
-        let needs_font = style.bold || style.italic || style.font_color.is_some();
-        let font_id = if needs_font {
-            let tag = format!(
-                "<font>{}{}{}</font>",
-                if style.bold { "<b/>" } else { "" },
-                if style.italic { "<i/>" } else { "" },
-                style
-                    .font_color
-                    .map(|c| format!("<color rgb=\"FF{}\"/>", c.to_hex()))
-                    .unwrap_or_default(),
-            );
-            new_font_tags.push(tag);
-            let id = next_font_id;
-            next_font_id += 1;
-            id
-        } else {
-            0 // font mặc định (id 0 luôn tồn tại theo chuẩn OOXML)
-        };
+        // Clone xf/font GỐC rồi chỉ đổi phần khác, giữ numFmt, viền, font...
+        let base = all_styles.get(style.base as usize).cloned().unwrap_or_default();
+        let base_xf = xfs
+            .get(style.base as usize)
+            .cloned()
+            .unwrap_or_else(|| "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>".to_string());
+        let mut xf = base_xf.clone();
 
-        let fill_id = if let Some(bg) = style.bg_color {
-            let tag = format!(
-                "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{hex}\"/><bgColor rgb=\"FF{hex}\"/></patternFill></fill>",
-                hex = bg.to_hex()
-            );
-            new_fill_tags.push(tag);
-            let id = next_fill_id;
-            next_fill_id += 1;
-            id
-        } else {
-            0 // "no fill" (id 0 theo chuẩn OOXML mặc định)
-        };
+        if (style.bold, style.italic, style.font_color) != (base.bold, base.italic, base.font_color) {
+            let font_id: usize = attr_of(&base_xf, "fontId").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut font = fonts.get(font_id).cloned().unwrap_or_else(|| "<font/>".to_string());
+            if font.ends_with("/>") && !font.contains("><") {
+                font = format!("{}></font>", &font[..font.len() - 2]);
+            }
+            let mut add = String::new();
+            for (tag, on, was) in [("b", style.bold, base.bold), ("i", style.italic, base.italic)] {
+                if on != was {
+                    remove_empty_tag(&mut font, tag);
+                    if on {
+                        add.push_str(&format!("<{tag}/>"));
+                    }
+                }
+            }
+            if style.font_color != base.font_color {
+                remove_empty_tag(&mut font, "color");
+                if let Some(c) = style.font_color {
+                    add.push_str(&format!("<color rgb=\"FF{}\"/>", c.to_hex()));
+                }
+            }
+            let at = font.find('>').map(|i| i + 1).unwrap_or(0);
+            font.insert_str(at, &add);
+            set_attr(&mut xf, "fontId", &(existing_font_count + new_font_tags.len()).to_string());
+            set_attr(&mut xf, "applyFont", "1");
+            new_font_tags.push(font);
+        }
 
-        new_xf_ids.push((font_id, fill_id));
+        if style.bg_color != base.bg_color {
+            let fill_id = match style.bg_color {
+                Some(bg) => {
+                    new_fill_tags.push(format!(
+                        "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{hex}\"/><bgColor rgb=\"FF{hex}\"/></patternFill></fill>",
+                        hex = bg.to_hex()
+                    ));
+                    existing_fill_count + new_fill_tags.len() - 1
+                }
+                None => 0,
+            };
+            set_attr(&mut xf, "fillId", &fill_id.to_string());
+            set_attr(&mut xf, "applyFill", "1");
+        }
+        new_xf_tags.push(xf);
     }
 
     loop {
@@ -347,10 +429,7 @@ pub fn sync_styles_xml(
                 writer.write_event(Event::End(e))?;
             }
             Event::End(e) if e.local_name().as_ref() == b"cellXfs" => {
-                for (font_id, fill_id) in &new_xf_ids {
-                    let tag = format!(
-                        "<xf numFmtId=\"0\" fontId=\"{font_id}\" fillId=\"{fill_id}\" borderId=\"0\" xfId=\"0\"/>"
-                    );
+                for tag in &new_xf_tags {
                     writer.get_mut().extend_from_slice(tag.as_bytes());
                 }
                 writer.write_event(Event::End(e))?;
@@ -365,7 +444,7 @@ pub fn sync_styles_xml(
                 writer.write_event(Event::Start(rewrite_count(&e, existing_fill_count + new_fill_tags.len())?))?;
             }
             Event::Start(e) if e.local_name().as_ref() == b"cellXfs" => {
-                writer.write_event(Event::Start(rewrite_count(&e, existing_count + new_xf_ids.len())?))?;
+                writer.write_event(Event::Start(rewrite_count(&e, existing_count + new_xf_tags.len())?))?;
             }
             other => {
                 writer.write_event(other)?;
@@ -375,6 +454,41 @@ pub fn sync_styles_xml(
     }
 
     Ok(Some(writer.into_inner()))
+}
+
+/// XML của từng element con trong <name>...</name>.
+fn section_children(xml: &str, name: &str) -> Vec<String> {
+    top_level(xml)
+        .into_iter()
+        .find(|k| k.0 == name)
+        .map(|(_, a, b)| {
+            let section = &xml[a..b];
+            top_level(section).into_iter().map(|(_, x, y)| section[x..y].to_string()).collect()
+        })
+        .unwrap_or_default()
+}
+
+fn attr_of(elem: &str, key: &str) -> Option<String> {
+    let (_, rest) = elem.split_once(&format!(" {key}=\""))?;
+    rest.split_once('"').map(|(v, _)| v.to_string())
+}
+
+/// Đặt attribute trên thẻ mở đầu tiên.
+fn set_attr(elem: &mut String, key: &str, value: &str) {
+    if let Some(old) = attr_of(elem, key) {
+        *elem = elem.replacen(&format!(" {key}=\"{old}\""), &format!(" {key}=\"{value}\""), 1);
+    } else if let Some(at) = elem.find([' ', '/', '>']) {
+        elem.insert_str(at, &format!(" {key}=\"{value}\""));
+    }
+}
+
+/// Xoá <tag .../> (self-closing) trong 1 <font>.
+fn remove_empty_tag(font: &mut String, tag: &str) {
+    for (name, a, b) in top_level(font).into_iter().rev() {
+        if name == tag {
+            font.replace_range(a..b, "");
+        }
+    }
 }
 
 /// Đếm số tag con trực tiếp (ví dụ <font> trong <fonts>) để biết id tiếp

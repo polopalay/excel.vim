@@ -3,17 +3,17 @@
 //! thao tác trực tiếp trên xl/workbook.xml + xl/workbook.xml.rels +
 //! [Content_Types].xml, copy mọi entry khác y nguyên.
 
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek};
 
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::writer::Writer;
-use zip::write::FileOptions;
-use zip::{ZipArchive, ZipWriter};
+use zip::ZipArchive;
 
 use crate::bail;
 use crate::error::AppResult;
 use crate::model::SheetEntry;
 use crate::xlsx_read::read_zip_entry;
+use crate::xlsx_write::write_xlsx_replacing_entries;
 
 pub fn list_sheet_names(entries: &[SheetEntry]) -> Vec<String> {
     entries.iter().map(|e| e.name.clone()).collect()
@@ -71,14 +71,15 @@ pub fn create_sheet<R: Read + Seek>(
     let new_content_types_xml =
         add_override_to_content_types(content_types_xml, &format!("/xl/worksheets/sheet{file_idx}.xml"))?;
 
-    write_xlsx_with_replacements(
+    write_xlsx_replacing_entries(
         &mut archive,
         &[
             ("xl/workbook.xml", new_workbook_xml),
             ("xl/_rels/workbook.xml.rels", new_rels_xml),
             ("[Content_Types].xml", new_content_types_xml),
+            (new_path.as_str(), empty_sheet_xml),
         ],
-        &[(new_path, empty_sheet_xml)],
+        &[],
     )
 }
 
@@ -102,11 +103,7 @@ pub fn rename_sheet<R: Read + Seek>(
     let new_workbook_xml =
         crate::xlsx_write::rename_sheet_in_workbook_xml(workbook_xml, &target.rid, new_name)?;
 
-    write_xlsx_with_replacements(
-        &mut archive,
-        &[("xl/workbook.xml", new_workbook_xml)],
-        &[],
-    )
+    write_xlsx_replacing_entries(&mut archive, &[("xl/workbook.xml", new_workbook_xml)], &[])
 }
 
 /// Xoá sheet: gỡ <sheet> khỏi workbook.xml, gỡ <Relationship> khỏi rels, gỡ
@@ -133,14 +130,14 @@ pub fn delete_sheet<R: Read + Seek>(
     let target_abs_path = format!("/{}", target.path);
     let new_content_types_xml = remove_override_from_content_types(content_types_xml, &target_abs_path)?;
 
-    write_xlsx_with_replacements_and_removals(
+    write_xlsx_replacing_entries(
         &mut archive,
         &[
             ("xl/workbook.xml", new_workbook_xml),
             ("xl/_rels/workbook.xml.rels", new_rels_xml),
             ("[Content_Types].xml", new_content_types_xml),
         ],
-        &[target.path.clone()],
+        &[target.path.as_str()],
     )
 }
 
@@ -350,64 +347,6 @@ fn remove_override_from_content_types(xml: &[u8], part_name: &str) -> AppResult<
     }
 
     Ok(writer.into_inner())
-}
-
-/// Ghi lại zip: thay thế nội dung 1 số entry đã có (`replacements`), thêm
-/// các entry hoàn toàn mới (`additions`), giữ nguyên mọi entry khác.
-fn write_xlsx_with_replacements<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    replacements: &[(&str, Vec<u8>)],
-    additions: &[(String, Vec<u8>)],
-) -> AppResult<Vec<u8>> {
-    write_xlsx_internal(archive, replacements, additions, &[])
-}
-
-fn write_xlsx_with_replacements_and_removals<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    replacements: &[(&str, Vec<u8>)],
-    removals: &[String],
-) -> AppResult<Vec<u8>> {
-    write_xlsx_internal(archive, replacements, &[], removals)
-}
-
-fn write_xlsx_internal<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    replacements: &[(&str, Vec<u8>)],
-    additions: &[(String, Vec<u8>)],
-    removals: &[String],
-) -> AppResult<Vec<u8>> {
-    let mut out_buf = Vec::new();
-    {
-        let cursor = std::io::Cursor::new(&mut out_buf);
-        let mut zw = ZipWriter::new(cursor);
-        let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let name = entry.name().to_string();
-
-            if removals.iter().any(|r| r == &name) {
-                continue;
-            }
-
-            zw.start_file(&name, options)?;
-            if let Some((_, new_bytes)) = replacements.iter().find(|(p, _)| *p == name) {
-                zw.write_all(new_bytes)?;
-            } else {
-                let mut buf = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut buf)?;
-                zw.write_all(&buf)?;
-            }
-        }
-
-        for (path, bytes) in additions {
-            zw.start_file(path, options)?;
-            zw.write_all(bytes)?;
-        }
-
-        zw.finish()?;
-    }
-    Ok(out_buf)
 }
 
 /// Đọc toàn bộ workbook.xml / rels / content types cùng lúc, dùng chung bởi

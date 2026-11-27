@@ -330,6 +330,10 @@ fn build_partial_border_full(
     // Junction cuối cùng (sau cột cuối): luôn là góc phải, không có cột bên phải.
     let last_j = compute_junction(max_sheet_col + 1, max_sheet_col, vmerged_cols, hmerged_top, hmerged_bot);
     s.push(last_j);
+    // Mọi cột đều merge dọc: vẫn phải nhận ra đây là dòng viền khi parse.
+    if !s.contains('-') {
+        s = format!("+{}+", &s[1..s.len() - 1]);
+    }
     s
 }
 
@@ -372,6 +376,13 @@ fn compute_junction(
     }
 }
 
+/// Dòng viền. Dòng nội dung luôn bắt đầu "| " nên ô chứa "-" hay "+" không
+/// bị nhầm là viền.
+pub fn is_border(line: &str) -> bool {
+    line.chars().all(|c| matches!(c, '+' | '-' | '|' | ' '))
+        && (line.starts_with('+') || line.starts_with("|-") || line.contains("-+") || line.contains("+-"))
+}
+
 /// Parse bảng ASCII -> Vec<Vec<String>>.
 ///
 /// Phân biệt dòng content và dòng border:
@@ -399,15 +410,22 @@ pub fn parse_ascii(lines: &[String]) -> Vec<Vec<String>> {
         // ít nhất 1 ký tự '+' hoặc '-' (để phân biệt với 1 content row
         // toàn ô trống — vd "|       |       |" chỉ space và '|' giữa các
         // ô rỗng cũng có chữ thoả "chỉ +-| space" nhưng không phải border).
-        let is_border = line
-            .chars()
-            .all(|c| c == '+' || c == '-' || c == '|' || c == ' ')
-            && line.chars().any(|c| c == '+' || c == '-');
-        if is_border {
+        // Dòng content luôn bắt đầu "| " -> ô chứa "-" hay "+" không bị
+        // nhầm là viền.
+        if is_border(line) {
             continue;
         }
-        let parts: Vec<&str> = line.split('|').collect();
-        // split('|') trên dòng "|a|b|" cho ["", "a", "b", ""] -> bỏ đầu/cuối
+        // "\|" là ký tự '|' nằm trong ô.
+        let mut parts: Vec<String> = vec![String::new()];
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if chars.peek() == Some(&'|') => parts.last_mut().unwrap().push(chars.next().unwrap()),
+                '|' => parts.push(String::new()),
+                _ => parts.last_mut().unwrap().push(c),
+            }
+        }
+        // "|a|b|" cho ["", "a", "b", ""] -> bỏ đầu/cuối
         if parts.len() < 2 {
             rows.push(Vec::new());
             continue;
