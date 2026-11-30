@@ -56,6 +56,7 @@ pub fn read_shared_strings(bytes: Option<&[u8]>) -> AppResult<Vec<String>> {
     let mut current = String::new();
     let mut in_si = false;
     let mut in_t = false;
+    let mut in_phonetic = false; // <rPh>: phiên âm, không thuộc giá trị ô
     let mut buf = Vec::new();
 
     loop {
@@ -68,7 +69,9 @@ pub fn read_shared_strings(bytes: Option<&[u8]>) -> AppResult<Vec<String>> {
                 in_si = false;
                 strings.push(std::mem::take(&mut current));
             }
-            Event::Start(e) if in_si && e.local_name().as_ref() == b"t" => {
+            Event::Start(e) if e.local_name().as_ref() == b"rPh" => in_phonetic = true,
+            Event::End(e) if e.local_name().as_ref() == b"rPh" => in_phonetic = false,
+            Event::Start(e) if in_si && !in_phonetic && e.local_name().as_ref() == b"t" => {
                 in_t = true;
             }
             Event::End(e) if e.local_name().as_ref() == b"t" => {
@@ -142,6 +145,7 @@ pub fn read_styles(bytes: Option<&[u8]>) -> AppResult<Vec<CellStyle>> {
             Event::Start(e) if in_fonts && e.local_name().as_ref() == b"font" => {
                 cur_font = Some(FontInfo::default());
             }
+            Event::Empty(e) if in_fonts && e.local_name().as_ref() == b"font" => fonts.push(FontInfo::default()),
             Event::End(e) if in_fonts && e.local_name().as_ref() == b"font" => {
                 fonts.push(cur_font.take().unwrap_or_default());
             }
@@ -171,6 +175,7 @@ pub fn read_styles(bytes: Option<&[u8]>) -> AppResult<Vec<CellStyle>> {
             Event::Start(e) if in_fills && e.local_name().as_ref() == b"fill" => {
                 cur_fill = Some(FillInfo::default());
             }
+            Event::Empty(e) if in_fills && e.local_name().as_ref() == b"fill" => fills.push(FillInfo::default()),
             Event::End(e) if in_fills && e.local_name().as_ref() == b"fill" => {
                 fills.push(cur_fill.take().unwrap_or_default());
             }
@@ -338,6 +343,7 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
     let mut cur_value = String::new();
     let mut in_v = false;
     let mut in_is_t = false; // trong <is><t>...</t></is> (inline string)
+    let mut in_phonetic = false;
     let mut in_c = false;
     // Trạng thái đọc thẻ <f> (formula) bên trong <c>. Chỉ những cell có
     // <f> KHÔNG phải shared/array (t="normal" hoặc không có attribute t)
@@ -351,15 +357,6 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
     loop {
         let before = reader.buffer_position();
         match reader.read_event_into(&mut buf)? {
-            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"dimension" => {
-                if let Some(ref_attr) = get_attr(&e, "ref")? {
-                    // ref dạng "A1:F20" hoặc chỉ "A1" nếu sheet trống/1 cell
-                    if let Ok((_, _, max_c, max_r)) = crate::coord::parse_range(&ref_attr) {
-                        sheet.max_row = max_r;
-                        sheet.max_col = max_c;
-                    }
-                }
-            }
             Event::Start(ref e) | Event::Empty(ref e) if e.local_name().as_ref() == b"row" => {
                 cur_row = get_attr(e, "r")?.and_then(|v| v.parse().ok()).unwrap_or(cur_row + 1);
                 next_col = 1;
@@ -396,8 +393,6 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
                     // <c r="A1"/> rỗng
                     let (col, row) = ref_to_col_row(&r)?;
                     next_col = col + 1;
-                    sheet.max_row = sheet.max_row.max(row);
-                    sheet.max_col = sheet.max_col.max(col);
                     let style = cur_style_id.unwrap_or(0);
                     if style != 0 {
                         sheet.cell_style_id.insert((row, col), style);
@@ -437,8 +432,6 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
                         shared: cur_shared.take(),
                         raw: raw_cell(&xml[cell_start..reader.buffer_position()], &cell_ref),
                     });
-                    sheet.max_row = sheet.max_row.max(row);
-                    sheet.max_col = sheet.max_col.max(col);
                     if !resolved.is_empty() {
                         sheet.set(row, col, resolved);
                     }
@@ -473,7 +466,9 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
                 // inline string container <is><t>...</t></is>
                 let _ = e;
             }
-            Event::Start(e) if in_c && e.local_name().as_ref() == b"t" => {
+            Event::Start(e) if e.local_name().as_ref() == b"rPh" => in_phonetic = true,
+            Event::End(e) if e.local_name().as_ref() == b"rPh" => in_phonetic = false,
+            Event::Start(e) if in_c && !in_phonetic && e.local_name().as_ref() == b"t" => {
                 in_is_t = true;
             }
             Event::End(e) if e.local_name().as_ref() == b"t" => {
@@ -518,7 +513,28 @@ pub fn parse_sheet_xml(xml: &[u8], shared_strings: &[String], styles: &[CellStyl
         }
     }
 
+    // Vùng hiển thị theo dữ liệu thật (không tin <dimension>). Ô trống chỉ có
+    // định dạng được tính khi nằm gần dữ liệu; ở rất xa vẫn giữ nguyên khi lưu.
+    let data: Vec<(u32, u32)> = sheet.cells.keys().chain(sheet.formulas.keys()).copied().collect();
+    for (r, c) in data {
+        sheet.max_row = sheet.max_row.max(r);
+        sheet.max_col = sheet.max_col.max(c);
+    }
     sheet.recompute_bounds();
+    let (near_row, near_col) = (sheet.max_row + 1000, sheet.max_col + 100);
+    let near: Vec<(u32, u32)> = sheet.orig.keys().filter(|k| k.0 <= near_row && k.1 <= near_col).copied().collect();
+    for (r, c) in near {
+        sheet.max_row = sheet.max_row.max(r);
+        sheet.max_col = sheet.max_col.max(c);
+    }
+    // ponytail: bảng ASCII dựng toàn bộ vùng; quá lớn thì báo lỗi thay vì treo.
+    let area = sheet.max_row as u64 * sheet.max_col as u64;
+    if area > 3_000_000 {
+        return Err(AppError(format!(
+            "Sheet too large to show as a table: A1:{}",
+            crate::coord::col_row_to_ref(sheet.max_col, sheet.max_row)
+        )));
+    }
     Ok(sheet)
 }
 

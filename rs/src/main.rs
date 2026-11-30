@@ -20,8 +20,14 @@ use model::{Rgb, SheetEntry};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if let Err(e) = run(&args) {
-        eprintln!("{e}");
+    // Stack lớn: công thức được tính đệ quy theo chuỗi phụ thuộc.
+    let ok = std::thread::Builder::new()
+        .stack_size(512 << 20)
+        .spawn(move || run(&args).map_err(|e| eprintln!("{e}")).is_ok())
+        .expect("cannot start worker thread")
+        .join()
+        .unwrap_or(false);
+    if !ok {
         std::process::exit(1);
     }
 }
@@ -194,18 +200,32 @@ fn build_minimal_xlsx(sheet_name: &str) -> AppResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// Ghi file atomic: viết ra file tạm cùng thư mục rồi rename, tránh để file
-/// .xlsx ở trạng thái hỏng nếu chương trình bị ngắt giữa lúc ghi.
+/// Ghi atomic (file tạm + rename) vào đúng file đích: đi theo symlink và giữ
+/// nguyên quyền của file cũ.
 fn atomic_write(path: &str, bytes: &[u8]) -> AppResult<()> {
-    let target = Path::new(path);
-    let dir = target.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_path = dir.join(format!(
-        ".{}.tmp{}",
-        target.file_name().and_then(|n| n.to_str()).unwrap_or("excel_rs"),
-        std::process::id()
-    ));
-    fs::write(&tmp_path, bytes)?;
-    fs::rename(&tmp_path, target)?;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
+    let mut tmp = target.clone().into_os_string();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let write = || -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        let old = std::fs::metadata(&target).ok();
+        #[cfg(unix)]
+        if old.is_some() {
+            // chưa ai khác đọc được trong lúc đang ghi
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        if let Some(m) = old {
+            f.set_permissions(m.permissions())?;
+        }
+        std::fs::rename(&tmp, &target)
+    };
+    write().map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    })?;
     Ok(())
 }
 
@@ -262,7 +282,8 @@ fn load_styles<R: std::io::Read + std::io::Seek>(
 /// Việt cũ (đỏ, vàng, xanh-la...) để tương thích ngược. Khoảng trắng/gạch
 /// nối trong tên màu đều được bỏ qua khi so khớp.
 fn parse_color(input: &str) -> AppResult<Option<Rgb>> {
-    let lower = input.trim().to_lowercase();
+    // :ExcelSetBg "#FFE599" truyền cả dấu nháy.
+    let lower = input.trim().trim_matches(['"', '\'']).to_lowercase();
     let normalized: String = lower.chars().filter(|c| *c != ' ' && *c != '-' && *c != '_').collect();
     if normalized == "none" || normalized == "clear" || normalized == "xoa" || normalized == "xóa" {
         return Ok(None);
@@ -610,6 +631,7 @@ fn cmd_merge(path: &str, range_ref: &str, sheet_name: Option<&str>) -> AppResult
                 "Vùng không hợp lệ để gộp: {range_ref} (cần ít nhất 2 ô)"
             )));
         }
+        formula::evaluate_all(&mut sheet);
         Ok(sheet)
     })
 }

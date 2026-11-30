@@ -39,6 +39,8 @@ No Microsoft Excel, LibreOffice, WPS Office, Python, or OpenPyXL is required.
 * Formula dependency evaluation
 * Circular reference detection
 * Built-in formula parser and evaluator
+* Built-in date and time functions
+* Excel date serial values and relative formula references
 * No external calculation engine required
 
 ### Formatting
@@ -210,22 +212,6 @@ Sheet1 / C15  =SUM(A1:A10)
 
 ---
 
-### Formula Engine
-
-* Display calculated formula results
-* View the original formula of the current cell from the statusline
-* Toggle between calculated values and formulas
-* Automatically recalculate formulas after editing
-* Formula dependency evaluation
-* Circular reference detection
-* Built-in formula parser and evaluator
-* Built-in date and time functions
-* Supports Excel date serial values
-* Supports relative formula references
-* No external calculation engine required
-
----
-
 # Supported Formula Features
 
 ## Operators
@@ -293,6 +279,7 @@ DAY
 WEEKDAY
 TODAY
 NOW
+IFERROR
 ```
 
 Additional features
@@ -343,21 +330,38 @@ Additional features
 
 # Limitations
 
-* Only `.xlsx` files are supported
-* Cross-worksheet references are not yet supported
-* Named ranges are not yet supported
-* Inserting/deleting rows does not shift conditional formatting, data validation, hyperlinks or references from other sheets
-* Undo (`u`) does not go back past `:w`, a style/merge command or a sheet switch
+### Editing
+
+* Inserting/removing columns is not supported: a save that changes the number of cells in an existing row is refused (appending/removing at the end of a row is allowed)
+* Typing `\n` inside a cell becomes a line break (so `C:\new` is not kept literally)
 * A `|` inside a cell is shown and typed as `\|`
-* Run `cargo test --release` in `rs/` for the round-trip checks
-* `TODAY()` and `NOW()` currently use UTC time
-* Date values are stored as native Excel serial numbers
-* Number formatting (currency, percentage, and date display formats) is not yet applied automatically
-* Charts are not editable
-* Embedded images are ignored
-* Pivot tables are not editable
-* VBA macros are preserved but cannot be edited
+* `.5`, `+5` and `true` are stored as number / boolean; prefix with `'` to keep text (`'007`, `'+84...`). `1,000`, `50%` and dates such as `2024-01-01` are stored as text
+* Copying a row (`yy` / `p`) in value mode copies values only, not formulas or styles
+* Typing into a hidden cell of a merged range is refused
+* If the file changed on disk since it was loaded, saving is refused (`:e!` reloads, `:w!` overwrites)
+* Undo (`u`) does not go back past `:w`, a style/merge command or a sheet switch
+* A sheet whose table would exceed 3,000,000 cells is not opened
+
+### Formulas
+
+* Cross-worksheet references, named ranges, whole columns/rows (`A:A`, `1:1`) and functions not listed above (`VLOOKUP`, `SUMIF`, ...) are not evaluated: an unchanged formula (including one whose references only moved with inserted/deleted rows) keeps the value Excel cached until Excel recalculates, a new or edited one shows `#NAME?` until Excel recalculates
+* Array formulas are not evaluated; a save that would move one is refused
+* Deleting a row turns single references to it into `#REF!`; a range deleted entirely moves to the next row instead
+* `TODAY()` and `NOW()` use UTC
+
+### Rows and sheets
+
+* Inserting/deleting rows does not shift conditional formatting, data validation, hyperlinks, auto filter, tables, comments, drawings, defined names or references from other sheets
+* Renaming a sheet updates cell and chart formulas and defined names, but not conditional formatting, data validation or hyperlinks
+* A sheet referenced by formulas on another sheet cannot be deleted
+
+### Not supported
+
+* Only `.xlsx` files
+* Number formats (currency, percentage, date) are not applied; dates show as serial numbers
+* Charts and pivot tables are not editable, embedded images are ignored, VBA macros are preserved but cannot be edited
 * Extremely complex Excel layouts may not render identically to Microsoft Excel
+* Run `cargo test --release` in `rs/` for the round-trip checks
 
 ---
 
@@ -485,6 +489,7 @@ Example:
 | `:ExcelItalic`      | Toggle italic           |
 | `:ExcelMerge`       | Merge cells             |
 | `:ExcelUnmerge`     | Unmerge cells           |
+| `:ExcelApplyFormula` | Fill the first cell's formula over the selection |
 
 ---
 
@@ -503,59 +508,11 @@ Built-in highlighting includes:
 
 ---
 
-# Supported Features
-
-| Feature                      | Status |
-| ---------------------------- | ------ |
-| Read XLSX                    | ✓      |
-| Write XLSX                   | ✓      |
-| Formula Evaluation           | ✓      |
-| Formula Viewer               | ✓      |
-| Automatic Recalculation      | ✓      |
-| Dependency Evaluation        | ✓      |
-| Circular Reference Detection | ✓      |
-| Multiple Worksheets          | ✓      |
-| Add Worksheet                | ✓      |
-| Rename Worksheet             | ✓      |
-| Delete Worksheet             | ✓      |
-| Merge Cells                  | ✓      |
-| Unmerge Cells                | ✓      |
-| Preserve Merged Cells        | ✓      |
-| Bold                         | ✓      |
-| Italic                       | ✓      |
-| Font Color                   | ✓      |
-| Background Color             | ✓      |
-| Cell Navigation              | ✓      |
-| Statusline Formula Preview   | ✓      |
-| XLS Format                   | ✗      |
-| Charts Editing               | ✗      |
-| Embedded Images              | ✗      |
-| Pivot Tables                 | ✗      |
-| VBA Macros                   | ✗      |
-
----
-
 # ZIP Plugin Compatibility
 
 Excel workbooks are ZIP containers internally.
 
 The plugin automatically overrides Vim's built-in `zip.vim` handlers for `.xlsx` files, so no additional configuration is required.
-
----
-
-# Limitations
-
-* Only `.xlsx` files are supported
-* Cross-worksheet references are not yet supported
-* Named ranges are not yet supported
-* Inserting/deleting rows does not shift conditional formatting, data validation, hyperlinks or references from other sheets
-* A `|` inside a cell is shown and typed as `\|`
-* Run `cargo test --release` in `rs/` for the round-trip checks
-* Charts are not editable
-* Embedded images are ignored
-* Pivot tables are not editable
-* VBA macros are preserved but cannot be edited
-* Extremely complex Excel layouts may not render identically to Microsoft Excel
 
 ---
 

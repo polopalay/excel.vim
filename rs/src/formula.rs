@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::coord::ref_to_col_row;
 use crate::model::SheetData;
+use crate::xlsx_write::looks_numeric;
 
 // ----------------------------------------------------------------------------
 // Value: kết quả trung gian / cuối cùng của 1 phép tính
@@ -75,8 +76,7 @@ impl Value {
     }
 }
 
-/// Format số kiểu Excel: số nguyên -> không có ".0", số thực -> cắt bớt
-/// sai số dấu phẩy động (0.1+0.2 = 0.30000000000000004) để hiển thị gọn.
+/// Format số kiểu Excel: 15 chữ số có nghĩa (0.1+0.2 -> 0.3).
 fn format_number(n: f64) -> String {
     if !n.is_finite() {
         return "#NUM!".to_string();
@@ -84,14 +84,12 @@ fn format_number(n: f64) -> String {
     if n == n.trunc() && n.abs() < 1e15 {
         return format!("{}", n as i64);
     }
-    let mut s = format!("{n:.10}");
-    while s.ends_with('0') {
-        s.pop();
+    let r: f64 = format!("{n:.14e}").parse().unwrap_or(n);
+    if r.abs() >= 1e21 || r.abs() < 1e-9 {
+        format!("{r:e}")
+    } else {
+        format!("{r}")
     }
-    if s.ends_with('.') {
-        s.pop();
-    }
-    s
 }
 
 fn truthy(v: &Value) -> bool {
@@ -104,16 +102,57 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
-/// So sánh 2 Value: nếu cả 2 quy đổi được sang số -> so sánh số học,
-/// ngược lại so sánh text (không phân biệt hoa/thường, giống Excel).
+/// So sánh kiểu Excel: khác kiểu thì Số < Text < Bool; text không phân biệt
+/// hoa/thường; ô rỗng nhận kiểu của vế kia.
 fn compare_values(l: &Value, r: &Value) -> std::cmp::Ordering {
-    match (l.as_number(), r.as_number()) {
-        (Ok(a), Ok(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
-        _ => l
-            .to_display_string()
-            .to_uppercase()
-            .cmp(&r.to_display_string().to_uppercase()),
+    let blank_as = |other: &Value| match other {
+        Value::Text(_) => Value::Text(String::new()),
+        Value::Bool(_) => Value::Bool(false),
+        _ => Value::Number(0.0),
+    };
+    let l = if *l == Value::Empty { blank_as(r) } else { l.clone() };
+    let r = if *r == Value::Empty { blank_as(&l) } else { r.clone() };
+    let rank = |v: &Value| match v {
+        Value::Text(_) => 1,
+        Value::Bool(_) => 2,
+        _ => 0,
+    };
+    match (&l, &r) {
+        (Value::Number(a), Value::Number(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+        (Value::Text(a), Value::Text(b)) => a.to_uppercase().cmp(&b.to_uppercase()),
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        _ => rank(&l).cmp(&rank(&r)),
     }
+}
+
+/// Lỗi "chưa hỗ trợ": công thức không đổi thì giữ giá trị Excel đã cache.
+fn unsupported() -> Value {
+    Value::Error("#NAME?".to_string())
+}
+
+// ----------------------------------------------------------------------------
+// Cell ref (dùng chung cho tokenizer và việc dịch ref)
+// ----------------------------------------------------------------------------
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '$' | '_' | '.')
+}
+
+/// Cả "từ" là 1 cell ref (A1, $B$12, trong giới hạn XFD1048576)?
+/// Trả (cột, cột tuyệt đối, dòng, dòng tuyệt đối).
+fn parse_ref(word: &str) -> Option<(u32, bool, u32, bool)> {
+    let col_abs = word.starts_with('$');
+    let rest = word.strip_prefix('$').unwrap_or(word);
+    let n = rest.find(|c: char| !c.is_ascii_alphabetic())?;
+    let (letters, rest) = rest.split_at(n);
+    let row_abs = rest.starts_with('$');
+    let digits = rest.strip_prefix('$').unwrap_or(rest);
+    if !(1..=3).contains(&letters.len()) || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let col = crate::coord::letters_to_col(letters);
+    let row: u32 = digits.parse().ok()?;
+    (col <= 16384 && (1..=1_048_576).contains(&row)).then_some((col, col_abs, row, row_abs))
 }
 
 // ----------------------------------------------------------------------------
@@ -137,6 +176,7 @@ enum Tok {
     Caret,
     Amp,
     Percent,
+    RefError,
     Eq,
     Ne,
     Lt,
@@ -146,9 +186,6 @@ enum Tok {
 }
 
 /// Tách 1 chuỗi formula (KHÔNG có dấu "=" đầu) thành danh sách token.
-/// Cell ref được nhận diện bằng pattern "chữ + số liền nhau" (ví dụ A1,
-/// $B$12) ngay trong lúc quét ký tự, không cần token IDENT riêng rồi ghép
-/// lại — tránh nhầm với tên hàm có số trong tên (LOG10...).
 fn tokenize(src: &str) -> Result<Vec<Tok>, Value> {
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
@@ -229,12 +266,25 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Value> {
             '"' => {
                 let mut s = String::new();
                 i += 1;
-                while i < chars.len() && chars[i] != '"' {
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        if chars.get(i + 1) != Some(&'"') {
+                            break;
+                        }
+                        i += 1; // "" = 1 dấu nháy trong chuỗi
+                    }
                     s.push(chars[i]);
                     i += 1;
                 }
-                i += 1; // bỏ qua dấu " đóng (nếu chuỗi không kết thúc đúng, chấp nhận cắt)
+                if i >= chars.len() {
+                    return Err(unsupported());
+                }
+                i += 1;
                 out.push(Tok::Str(s));
+            }
+            '#' if chars[i..].starts_with(&['#', 'R', 'E', 'F', '!']) => {
+                out.push(Tok::RefError);
+                i += 5;
             }
             '0'..='9' | '.' => {
                 let start = i;
@@ -260,23 +310,21 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, Value> {
                     .map_err(|_| Value::Error("#VALUE!".to_string()))?;
                 out.push(Tok::Num(n));
             }
-            '$' | 'a'..='z' | 'A'..='Z' => {
+            '$' | '_' | 'a'..='z' | 'A'..='Z' => {
                 let start = i;
-                while i < chars.len() && (chars[i].is_ascii_alphabetic() || chars[i] == '$') {
+                while i < chars.len() && is_word(chars[i]) {
                     i += 1;
                 }
-                let letters_part: String = chars[start..i].iter().collect();
-                if i < chars.len() && chars[i].is_ascii_digit() {
-                    // chữ + số liền nhau ngay sau -> cell ref (A1, $A$1, ...)
-                    let digit_start = i;
-                    while i < chars.len() && chars[i].is_ascii_digit() {
-                        i += 1;
+                let word: String = chars[start..i].iter().collect();
+                match parse_ref(&word) {
+                    Some(_) if chars.get(i) != Some(&'(') => {
+                        out.push(Tok::Ref(word.replace('$', "").to_uppercase()));
                     }
-                    let digits: String = chars[digit_start..i].iter().collect();
-                    let clean_ref = format!("{}{}", letters_part.replace('$', ""), digits);
-                    out.push(Tok::Ref(clean_ref.to_uppercase()));
-                } else {
-                    out.push(Tok::Ident(letters_part.to_uppercase()));
+                    _ => {
+                        let name = word.to_uppercase();
+                        let name = name.strip_prefix("_XLFN.").unwrap_or(&name);
+                        out.push(Tok::Ident(name.to_string()));
+                    }
                 }
             }
             _ => return Err(Value::Error("#NAME?".to_string())),
@@ -294,6 +342,7 @@ enum Expr {
     Num(f64),
     Str(String),
     Bool(bool),
+    RefError,
     CellRef(String),
     RangeRef(String, String),
     Neg(Box<Expr>),
@@ -363,13 +412,14 @@ impl Parser {
     }
 
     fn parse_power(&mut self) -> Result<Expr, Value> {
-        let base = self.parse_unary()?;
-        if matches!(self.peek(), Some(Tok::Caret)) {
+        let mut left = self.parse_unary()?;
+        // Excel: ^ kết hợp trái (2^3^2 = 64).
+        while matches!(self.peek(), Some(Tok::Caret)) {
             self.next();
-            let exp = self.parse_power()?; // ^ kết hợp phải (right-associative)
-            return Ok(Expr::BinOp(Tok::Caret, Box::new(base), Box::new(exp)));
+            let right = self.parse_unary()?;
+            left = Expr::BinOp(Tok::Caret, Box::new(left), Box::new(right));
         }
-        Ok(base)
+        Ok(left)
     }
 
     fn parse_unary(&mut self) -> Result<Expr, Value> {
@@ -398,6 +448,7 @@ impl Parser {
         match self.next() {
             Some(Tok::Num(n)) => Ok(Expr::Num(n)),
             Some(Tok::Str(s)) => Ok(Expr::Str(s)),
+            Some(Tok::RefError) => Ok(Expr::RefError),
             Some(Tok::Ref(r)) => {
                 if matches!(self.peek(), Some(Tok::Colon)) {
                     self.next();
@@ -556,20 +607,56 @@ fn now_serial() -> f64 {
 type Cache = HashMap<(u32, u32), Value>;
 type Visiting = HashSet<(u32, u32)>;
 
-/// Diễn giải nội dung 1 cell KHÔNG có formula (literal) thành Value, dùng
-/// đúng quy ước hiển thị hiện có của plugin: "" -> rỗng, parse được số ->
-/// số, "TRUE"/"FALSE" -> bool, còn lại -> text.
-fn parse_literal(s: &str) -> Value {
+/// Giá trị 1 cell KHÔNG có formula, cùng kiểu với lúc ghi ra file: chữ vẫn là
+/// chữ (kể cả "10"), số/bool theo kiểu gốc hoặc theo cách writer sẽ ghi.
+fn literal_value(sheet: &SheetData, key: (u32, u32)) -> Value {
+    let s = sheet.get(key.0, key.1).unwrap_or("");
     if s.is_empty() {
-        Value::Empty
-    } else if let Ok(n) = s.parse::<f64>() {
-        Value::Number(n)
-    } else if s == "TRUE" {
-        Value::Bool(true)
-    } else if s == "FALSE" {
-        Value::Bool(false)
-    } else {
-        Value::Text(s.to_string())
+        return Value::Empty;
+    }
+    if sheet.forced_text.contains(&key) {
+        return Value::Text(s.to_string());
+    }
+    let orig = sheet.orig.get(&key);
+    let kind = orig.and_then(|o| o.kind.as_deref());
+    let was_text = matches!(kind, Some("s" | "str" | "inlineStr"));
+    if let Some(o) = orig.filter(|o| o.value == s) {
+        if was_text {
+            return Value::Text(s.to_string());
+        }
+        if o.formula.is_none() {
+            if kind == Some("e") {
+                return Value::Error(s.to_string());
+            }
+            if let Ok(n) = s.parse::<f64>() {
+                return Value::Number(n);
+            }
+        }
+    }
+    let text_number = was_text && orig.is_some_and(|o| looks_numeric(&o.value));
+    match s {
+        "TRUE" => Value::Bool(true),
+        "FALSE" => Value::Bool(false),
+        _ if !text_number && looks_numeric(s) => {
+            s.parse().map(Value::Number).unwrap_or_else(|_| Value::Text(s.to_string()))
+        }
+        _ => Value::Text(s.to_string()),
+    }
+}
+
+/// Giá trị Excel đã cache của công thức KHÔNG đổi (hoặc chỉ dời dòng).
+fn cached_value(sheet: &SheetData, key: (u32, u32)) -> Option<Value> {
+    let o = sheet.orig.get(&key)?;
+    let current = sheet.formulas.get(&key);
+    if o.formula.is_none() || (o.formula.as_ref() != current && sheet.shifted_formulas.get(&key) != current) {
+        return None;
+    }
+    match o.kind.as_deref() {
+        Some("str" | "s" | "inlineStr") => Some(Value::Text(o.value.clone())),
+        _ if o.value.is_empty() => None,
+        Some("e") => Some(Value::Error(o.value.clone())),
+        Some("b") => Some(Value::Bool(o.value == "TRUE")),
+        _ => o.value.parse().ok().map(Value::Number),
     }
 }
 
@@ -592,8 +679,9 @@ fn eval_formula_text(
     };
     let mut parser = Parser { toks, pos: 0 };
     match parser.parse_expr() {
-        Ok(ast) => eval_expr(&ast, sheet, cache, visiting, cur_row, cur_col),
-        Err(e) => e,
+        // Còn token thừa ("1+2)") hoặc cú pháp lạ -> chưa hỗ trợ.
+        Ok(ast) if parser.pos >= parser.toks.len() => eval_expr(&ast, sheet, cache, visiting, cur_row, cur_col),
+        _ => unsupported(),
     }
 }
 
@@ -615,15 +703,25 @@ fn eval_cell(
         return Value::Error("#CIRCULAR!".to_string());
     }
 
+    // ponytail: đệ quy theo chuỗi phụ thuộc, chặn ở 100k tầng (stack 512MB
+    // trong main); đổi sang duyệt bằng stack riêng nếu cần chuỗi dài hơn.
+    if visiting.len() >= 100_000 {
+        return unsupported();
+    }
+
     let value = if let Some(formula) = sheet.formulas.get(&(row, col)).cloned() {
         visiting.insert((row, col));
         // row, col chính là toạ độ của cell ĐANG chứa formula này -> dùng
         // làm cur_row/cur_col cho ROW()/COLUMN() không tham số bên trong.
         let result = eval_formula_text(&formula, sheet, cache, visiting, row, col);
         visiting.remove(&(row, col));
-        result
+        match result {
+            Value::Empty => Value::Number(0.0), // =Z1 trống -> 0 như Excel
+            v if v == unsupported() => cached_value(sheet, (row, col)).unwrap_or(v),
+            v => v,
+        }
     } else {
-        parse_literal(sheet.get(row, col).unwrap_or(""))
+        literal_value(sheet, (row, col))
     };
 
     cache.insert((row, col), value.clone());
@@ -642,6 +740,7 @@ fn eval_expr(
         Expr::Num(n) => Value::Number(*n),
         Expr::Str(s) => Value::Text(s.clone()),
         Expr::Bool(b) => Value::Bool(*b),
+        Expr::RefError => Value::Error("#REF!".to_string()),
         Expr::Neg(inner) => match eval_expr(inner, sheet, cache, visiting, cur_row, cur_col).as_number() {
             Ok(n) => Value::Number(-n),
             Err(e) => e,
@@ -650,9 +749,8 @@ fn eval_expr(
             Ok((c, rr)) => eval_cell(sheet, rr, c, cache, visiting),
             Err(_) => Value::Error("#REF!".to_string()),
         },
-        // Range đứng riêng (không nằm trong hàm tổng hợp) không có nghĩa
-        // là 1 giá trị đơn -> giống Excel trả "#VALUE!".
-        Expr::RangeRef(..) => Value::Error("#VALUE!".to_string()),
+        // Range đứng riêng (array formula, implicit intersection) chưa hỗ trợ.
+        Expr::RangeRef(..) => unsupported(),
         Expr::BinOp(op, l, r) => {
             let lv = eval_expr(l, sheet, cache, visiting, cur_row, cur_col);
             if let Value::Error(e) = &lv {
@@ -723,8 +821,9 @@ fn collect_values(
             let (c1, r1) = ref_to_col_row(a).unwrap_or((0, 0));
             let (c2, r2) = ref_to_col_row(b).unwrap_or((0, 0));
             let mut out = Vec::new();
-            for rr in r1.min(r2)..=r1.max(r2) {
-                for cc in c1.min(c2)..=c1.max(c2) {
+            // Ngoài vùng dữ liệu toàn ô trống: cắt để =SUM(C1:ZZ200000) không treo.
+            for rr in r1.min(r2)..=r1.max(r2).min(sheet.max_row) {
+                for cc in c1.min(c2)..=c1.max(c2).min(sheet.max_col) {
                     out.push(eval_cell(sheet, rr, cc, cache, visiting));
                 }
             }
@@ -734,33 +833,31 @@ fn collect_values(
     }
 }
 
-/// SUM bỏ qua text/rỗng trong range (giống Excel), nhưng vẫn lan truyền lỗi
-/// thật (#REF!, #DIV/0!...) nếu gặp trong range.
 fn sum_values(values: &[Value]) -> Value {
-    let mut acc = 0.0;
-    for v in values {
-        match v {
-            Value::Error(e) => return Value::Error(e.clone()),
-            Value::Number(n) => acc += n,
-            Value::Bool(b) => acc += if *b { 1.0 } else { 0.0 },
-            Value::Text(_) | Value::Empty => {}
-        }
-    }
-    Value::Number(acc)
+    Value::Number(values.iter().filter_map(|v| if let Value::Number(n) = v { Some(*n) } else { None }).sum())
 }
 
 fn fold_minmax(values: &[Value], f: impl Fn(f64, f64) -> f64) -> Value {
-    let nums: Vec<f64> = values
-        .iter()
-        .filter_map(|v| match v {
-            Value::Number(n) => Some(*n),
-            _ => None,
-        })
-        .collect();
-    if nums.is_empty() {
-        return Value::Number(0.0);
+    let nums = values.iter().filter_map(|v| if let Value::Number(n) = v { Some(*n) } else { None });
+    Value::Number(nums.reduce(f).unwrap_or(0.0))
+}
+
+/// Tham số của SUM/AVERAGE/MIN/MAX/COUNT: từ ô/vùng chỉ lấy số (và lỗi), còn
+/// tham số gõ trực tiếp ("10", TRUE) được đổi sang số — giống Excel.
+fn collect_numbers(
+    e: &Expr,
+    sheet: &SheetData,
+    cache: &mut Cache,
+    visiting: &mut Visiting,
+    cur_row: u32,
+    cur_col: u32,
+) -> Vec<Value> {
+    let values = collect_values(e, sheet, cache, visiting, cur_row, cur_col);
+    if matches!(e, Expr::CellRef(_) | Expr::RangeRef(..)) {
+        values.into_iter().filter(|v| matches!(v, Value::Number(_) | Value::Error(_))).collect()
+    } else {
+        values.into_iter().map(|v| v.as_number().map(Value::Number).unwrap_or_else(|e| e)).collect()
     }
-    Value::Number(nums[1..].iter().fold(nums[0], |acc, &n| f(acc, n)))
 }
 
 fn eval_call(
@@ -795,6 +892,18 @@ fn eval_call(
         };
     }
 
+    // ponytail: IFERROR không nuốt #NAME? vì ở đây nó nghĩa là "chưa hỗ trợ".
+    if name == "IFERROR" {
+        if args.len() != 2 {
+            return unsupported();
+        }
+        let v = eval_expr(&args[0], sheet, cache, visiting, cur_row, cur_col);
+        return match v {
+            Value::Error(_) if v != unsupported() => eval_expr(&args[1], sheet, cache, visiting, cur_row, cur_col),
+            v => v,
+        };
+    }
+
     // ROW()/COLUMN() cần nhìn trực tiếp vào AST tham số (CellRef/RangeRef)
     // để lấy TOẠ ĐỘ, không phải GIÁ TRỊ của cell đó -> xử lý riêng, không
     // qua bước "trải thành Value" ở dưới (collect_values sẽ làm mất thông
@@ -811,28 +920,35 @@ fn eval_call(
         };
     }
 
-    let flat: Vec<Value> = args
-        .iter()
-        .flat_map(|a| collect_values(a, sheet, cache, visiting, cur_row, cur_col))
-        .collect();
+    const KNOWN: &[&str] = &[
+        "SUM", "AVERAGE", "MIN", "MAX", "COUNT", "ABS", "ROUND", "AND", "OR", "NOT", "CONCAT",
+        "CONCATENATE", "DATE", "YEAR", "MONTH", "DAY", "WEEKDAY", "TODAY", "NOW",
+    ];
+    if !KNOWN.contains(&name) {
+        return unsupported();
+    }
+    let numeric = matches!(name, "SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT");
+    let mut flat: Vec<Value> = Vec::new();
+    for a in args {
+        let values = if numeric {
+            collect_numbers(a, sheet, cache, visiting, cur_row, cur_col)
+        } else {
+            collect_values(a, sheet, cache, visiting, cur_row, cur_col)
+        };
+        flat.extend(values);
+    }
+    // COUNT bỏ qua lỗi (trừ "chưa hỗ trợ"); mọi hàm khác lan truyền lỗi.
+    if let Some(e) = flat.iter().find(|v| matches!(v, Value::Error(_)) && (name != "COUNT" || **v == unsupported())) {
+        return e.clone();
+    }
 
     match name {
         "SUM" => sum_values(&flat),
-        "AVERAGE" => {
-            let nums: Vec<f64> = flat
-                .iter()
-                .filter_map(|v| match v {
-                    Value::Number(n) => Some(*n),
-                    Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-                    _ => None,
-                })
-                .collect();
-            if nums.is_empty() {
-                Value::Error("#DIV/0!".to_string())
-            } else {
-                Value::Number(nums.iter().sum::<f64>() / nums.len() as f64)
-            }
-        }
+        "AVERAGE" => match (sum_values(&flat), flat.len()) {
+            (_, 0) => Value::Error("#DIV/0!".to_string()),
+            (Value::Number(total), n) => Value::Number(total / n as f64),
+            (other, _) => other,
+        },
         "MIN" => fold_minmax(&flat, f64::min),
         "MAX" => fold_minmax(&flat, f64::max),
         "COUNT" => Value::Number(flat.iter().filter(|v| matches!(v, Value::Number(_))).count() as f64),
@@ -842,10 +958,15 @@ fn eval_call(
             None => Value::Error("#VALUE!".to_string()),
         },
         "ROUND" => {
-            let n = flat.first().and_then(|v| v.as_number().ok()).unwrap_or(0.0);
-            let digits = flat.get(1).and_then(|v| v.as_number().ok()).unwrap_or(0.0) as i32;
-            let factor = 10f64.powi(digits);
-            Value::Number((n * factor).round() / factor)
+            let n = flat.first().map(Value::as_number).unwrap_or(Ok(0.0));
+            let digits = flat.get(1).map(Value::as_number).unwrap_or(Ok(0.0));
+            match (n, digits) {
+                (Ok(n), Ok(d)) => {
+                    let factor = 10f64.powi(d as i32);
+                    Value::Number((n * factor).round() / factor)
+                }
+                (Err(e), _) | (_, Err(e)) => e,
+            }
         }
         "AND" => Value::Bool(flat.iter().all(truthy)),
         "OR" => Value::Bool(flat.iter().any(truthy)),
@@ -883,7 +1004,7 @@ fn eval_call(
         "TODAY" => Value::Number(today_serial() as f64),
         "NOW" => Value::Number(now_serial()),
 
-        _ => Value::Error("#NAME?".to_string()),
+        _ => unsupported(),
     }
 }
 
@@ -900,15 +1021,15 @@ pub fn evaluate_all(sheet: &mut SheetData) {
     }
     for &(row, col) in &coords {
         if let Some(v) = cache.get(&(row, col)) {
-            // Hàm/cú pháp chưa hỗ trợ: công thức không đổi thì giữ giá trị
-            // Excel đã cache, đừng ghi đè bằng #NAME?.
-            let cached = sheet.orig.get(&(row, col)).filter(|o| {
-                matches!(v, Value::Error(_))
-                    && o.formula.as_ref() == sheet.formulas.get(&(row, col))
-                    && !o.value.is_empty()
-                    && !o.value.starts_with('#')
-            });
-            let text = cached.map(|o| o.value.clone()).unwrap_or_else(|| v.to_display_string());
+            let mut text = v.to_display_string();
+            // Số bằng giá trị cache (tới 15 chữ số) -> giữ nguyên text gốc.
+            if let (Value::Number(n), Some(o)) = (v, sheet.orig.get(&(row, col))) {
+                let same = matches!(o.kind.as_deref(), None | Some("n"))
+                    && o.value.parse::<f64>().is_ok_and(|c| (c - n).abs() <= 2e-15 * c.abs().max(n.abs()));
+                if same {
+                    text = o.value.clone();
+                }
+            }
             sheet.set(row, col, text);
         }
     }
@@ -933,141 +1054,93 @@ pub fn sheet_with_formula_text_shown(sheet: &SheetData) -> SheetData {
 }
 
 /// Dịch (shift) mọi cell reference trong 1 chuỗi formula theo
-/// (row_delta, col_delta) — dùng cho lệnh "Apply Formula" (giống kéo fill
-/// handle trong Excel): ô mẫu B2 = "B1+1", kéo xuống B3 sẽ tự thành
-/// "B2+1" (row_delta=+1), kéo sang C2 sẽ thành "C1+1" (col_delta=+1).
+/// (row_delta, col_delta) — dùng cho shared formula và "Apply Formula" (kéo
+/// fill handle): phần có "$" giữ nguyên, phần không có "$" bị dịch.
 ///
-/// QUY TẮC tương đối/tuyệt đối kiểu Excel: phần KHÔNG có dấu "$" đứng
-/// ngay trước sẽ bị dịch theo delta, phần CÓ "$" giữ nguyên — ví dụ
-/// "$A1" kéo ngang vẫn giữ cột A (có "$"), nhưng kéo xuống vẫn dịch dòng
-/// (không có "$" trước số dòng).
-///
-/// Chuỗi trong dấu nháy kép ("...") được giữ nguyên, không coi text bên
-/// trong là cell reference. Tên hàm có chứa số (ví dụ giả định "LOG10")
-/// cũng được giữ nguyên — nhận biết bằng cách: nếu ngay sau phần
-/// "chữ+số" là dấu "(" thì đó là tên hàm, không phải cell ref.
-///
-/// GIỚI HẠN: không tham chiếu sheet khác/named range (đã là giới hạn có
-/// từ trước của module này), và không tự phát hiện #REF! khi shift ra
-/// ngoài biên (row/col < 1 sẽ bị kẹp về 1 thay vì báo lỗi).
+/// GIỚI HẠN: không dịch vùng cả cột/dòng (A:A, 1:1); shift ra ngoài biên bị
+/// kẹp về 1 thay vì báo #REF!.
 pub fn shift_formula_refs(formula: &str, row_delta: i64, col_delta: i64) -> String {
-    map_formula_refs(formula, false, |col, col_abs, row, row_abs, _| {
-        (
+    map_formula_refs(formula, false, |col, col_abs, row, row_abs, _, _| {
+        Some((
             if col_abs { col } else { (col as i64 + col_delta).max(1) as u32 },
-            if row_abs { row } else { (row + row_delta).max(1) },
-        )
+            if row_abs { row } else { (row as i64 + row_delta).max(1) as u32 },
+        ))
     })
 }
 
 /// Đổi số dòng của mọi ref trong sheet hiện tại (sau khi chèn/xoá dòng).
-/// `row_map(dòng, dòng đầu vùng nếu ref này là cuối vùng)`.
-pub fn remap_formula_rows(formula: &str, row_map: impl Fn(u32, Option<u32>) -> u32) -> String {
-    map_formula_refs(formula, true, |col, _, row, _, start| {
-        (col, row_map(row as u32, start.map(|s| s as u32)) as i64)
+/// `row_map(dòng, dòng đầu vùng nếu ref này là cuối vùng, ref đơn?)`;
+/// None -> ref thành #REF!.
+pub fn remap_formula_rows(formula: &str, row_map: impl Fn(u32, Option<u32>, bool) -> Option<u32>) -> String {
+    map_formula_refs(formula, true, |col, _, row, _, start, single| {
+        row_map(row, start, single).map(|r| (col, r))
     })
 }
 
+/// Gọi `map(cột, cột $, dòng, dòng $, dòng đầu vùng, ref đơn)` cho từng cell
+/// ref. Bỏ qua chuỗi "...", tên sheet '...', [cột bảng], tên sheet/hàm/bảng.
 fn map_formula_refs(
     formula: &str,
     local_only: bool,
-    map: impl Fn(u32, bool, i64, bool, Option<i64>) -> (u32, i64),
+    map: impl Fn(u32, bool, u32, bool, Option<u32>, bool) -> Option<(u32, u32)>,
 ) -> String {
     // (vị trí ngay sau ref trước, dòng của nó): để biết ref là cuối vùng "A1:B2"
-    let mut previous: Option<(usize, i64)> = None;
+    let mut previous: Option<(usize, u32)> = None;
     // true khi ref đang xét thuộc sheet khác ("Sheet2!A1:B2")
     let mut qualified = false;
     let chars: Vec<char> = formula.chars().collect();
     let mut out = String::with_capacity(formula.len());
     let mut i = 0;
-    let mut in_string = false;
+    let mut quote: Option<char> = None;
+    let mut brackets = 0usize;
 
     while i < chars.len() {
         let c = chars[i];
-
-        if in_string {
-            out.push(c);
-            if c == '"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' {
-            in_string = true;
-            out.push(c);
-            i += 1;
-            continue;
-        }
-
-        if c == '$' || c.is_ascii_alphabetic() {
+        if quote.is_none() && brackets == 0 && is_word(c) {
             let start = i;
-            let mut j = i;
-            // phần chữ (+ dấu $ tuỳ chọn đứng trước chữ, ví dụ "$A")
-            while j < chars.len() && (chars[j].is_ascii_alphabetic() || chars[j] == '$') {
-                j += 1;
+            while i < chars.len() && is_word(chars[i]) {
+                i += 1;
             }
-            let letters_raw = &chars[start..j];
-            let col_absolute = letters_raw.first() == Some(&'$');
-            let letters: String = letters_raw.iter().filter(|c| **c != '$').collect();
-
-            let is_candidate = !letters.is_empty()
-                && j < chars.len()
-                && (chars[j].is_ascii_digit() || chars[j] == '$');
-
-            if is_candidate {
-                let row_absolute = chars[j] == '$';
-                let digit_start = if row_absolute { j + 1 } else { j };
-                let mut k = digit_start;
-                while k < chars.len() && chars[k].is_ascii_digit() {
-                    k += 1;
-                }
-
-                if k > digit_start {
-                    // Nếu ngay sau là "(" -> đây là TÊN HÀM kiểu "LOG10(",
-                    // không phải cell reference -> giữ nguyên, không dịch.
-                    if k < chars.len() && chars[k] == '(' {
-                        out.extend(chars[start..k].iter());
-                        i = k;
-                        continue;
-                    }
-
-                    let digits: String = chars[digit_start..k].iter().collect();
-                    let old_col = crate::coord::letters_to_col(&letters);
-                    let old_row: i64 = digits.parse().unwrap_or(1);
-
-                    qualified = start > 0
-                        && (chars[start - 1] == '!' || (chars[start - 1] == ':' && qualified));
-                    let (new_col, new_row) = if local_only && qualified {
-                        (old_col, old_row)
-                    } else {
-                        let range_start = previous
-                            .filter(|&(end, _)| end + 1 == start && chars[end] == ':')
-                            .map(|p| p.1);
-                        map(old_col, col_absolute, old_row, row_absolute, range_start)
-                    };
-                    previous = Some((k, old_row));
-
-                    if col_absolute {
-                        out.push('$');
-                    }
-                    out.push_str(&crate::coord::col_to_letters(new_col));
-                    if row_absolute {
-                        out.push('$');
-                    }
-                    out.push_str(&new_row.to_string());
-
-                    i = k;
-                    continue;
-                }
+            let word: String = chars[start..i].iter().collect();
+            let next = chars.get(i).copied();
+            let found = parse_ref(&word).filter(|_| !matches!(next, Some('(' | '!' | '[')));
+            let Some((col, col_abs, row, row_abs)) = found else {
+                out.push_str(&word);
+                continue;
+            };
+            qualified = start > 0 && (chars[start - 1] == '!' || (chars[start - 1] == ':' && qualified));
+            let mapped = if local_only && qualified {
+                Some((col, row))
+            } else {
+                let range_start = previous
+                    .filter(|&(end, _)| end + 1 == start && chars[end] == ':')
+                    .map(|p| p.1);
+                let single = range_start.is_none() && next != Some(':');
+                map(col, col_abs, row, row_abs, range_start, single)
+            };
+            previous = Some((i, row));
+            let Some((new_col, new_row)) = mapped else {
+                out.push_str("#REF!");
+                continue;
+            };
+            if col_abs {
+                out.push('$');
             }
-
-            // Không phải cell ref hợp lệ (tên hàm SUM/IF/..., hoặc "$" lẻ)
-            // -> giữ nguyên y nguyên đoạn vừa quét.
-            out.extend(letters_raw.iter());
-            i = j;
+            out.push_str(&crate::coord::col_to_letters(new_col));
+            if row_abs {
+                out.push('$');
+            }
+            out.push_str(&new_row.to_string());
             continue;
         }
-
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || (c == '\'' && brackets == 0) => quote = Some(c),
+            None if c == '[' => brackets += 1,
+            None if c == ']' => brackets = brackets.saturating_sub(1),
+            None => {}
+        }
         out.push(c);
         i += 1;
     }

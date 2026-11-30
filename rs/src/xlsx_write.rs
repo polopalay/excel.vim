@@ -19,7 +19,7 @@ use quick_xml::writer::Writer;
 use zip::write::FileOptions;
 use zip::{ZipArchive, ZipWriter};
 
-use crate::coord::col_row_to_ref;
+use crate::coord::{col_row_to_ref, ref_to_col_row};
 use crate::error::{AppError, AppResult};
 use crate::model::{CellStyle, SheetData};
 
@@ -34,6 +34,9 @@ fn xml_escape_text(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             // Excel chấp nhận literal newline trong <t xml:space="preserve">,
             // không cần escape \n / \r ở mức XML text.
+            // Ký tự điều khiển khác làm XML không hợp lệ.
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
             _ => out.push(ch),
         }
     }
@@ -41,22 +44,38 @@ fn xml_escape_text(s: &str) -> String {
 }
 
 /// Xác định attribute t="..." và text ghi vào <v> cho 1 cell CÓ công thức,
-/// dựa trên giá trị HIỂN THỊ (đã cache) của nó:
-///   - Số hợp lệ -> không cần t (mặc định numeric), v = chính số đó
-///   - "TRUE"/"FALSE" -> t="b", v = "1"/"0"
-///   - Còn lại (text/lỗi #REF! #DIV/0! ...) -> t="str", v = chính text đó
-///     (lỗi công thức Excel chuẩn dùng t="e", nhưng dùng "str" vẫn hiển
-///     thị đúng nội dung lỗi dạng text, đủ dùng cho mục đích của plugin)
+/// dựa trên giá trị HIỂN THỊ (đã cache) của nó: số / bool / lỗi chuẩn Excel,
+/// còn lại (kể cả rỗng, "nan", #CIRCULAR!) là chuỗi.
 fn formula_cached_type_and_value(value: &str) -> (Option<&'static str>, String) {
-    if value.parse::<f64>().is_ok() {
+    const ERRORS: &[&str] = &["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"];
+    let number = value.bytes().all(|b| b.is_ascii_digit() || b"+-.eE".contains(&b))
+        && value.parse::<f64>().is_ok_and(f64::is_finite);
+    if number {
         (None, value.to_string())
     } else if value == "TRUE" {
         (Some("b"), "1".to_string())
     } else if value == "FALSE" {
         (Some("b"), "0".to_string())
+    } else if ERRORS.contains(&value) {
+        (Some("e"), value.to_string())
     } else {
         (Some("str"), value.to_string())
     }
+}
+
+/// Hàm Excel 2016+ phải ghi kèm tiền tố _xlfn. trong file.
+fn with_xlfn(formula: &str) -> String {
+    let mut out = String::with_capacity(formula.len());
+    let mut in_string = false;
+    for (i, c) in formula.char_indices() {
+        in_string ^= c == '"';
+        let word_before = out.chars().last().is_some_and(|p| p.is_alphanumeric() || p == '_' || p == '.');
+        if !in_string && !word_before && formula[i..].get(..7).is_some_and(|w| w.eq_ignore_ascii_case("CONCAT(")) {
+            out.push_str("_xlfn.");
+        }
+        out.push(c);
+    }
+    out
 }
 
 const SKELETON: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -103,7 +122,7 @@ fn top_level(xml: &str) -> Vec<(String, usize, usize)> {
     out
 }
 
-fn looks_numeric(s: &str) -> bool {
+pub fn looks_numeric(s: &str) -> bool {
     // "007", SĐT, mã dài >15 chữ số -> giữ là chữ.
     let t = s.strip_prefix('-').unwrap_or(s);
     t.starts_with(|c: char| c.is_ascii_digit())
@@ -118,6 +137,7 @@ fn cell_unchanged(sheet: &SheetData, key: (u32, u32)) -> bool {
         o.value == sheet.get(key.0, key.1).unwrap_or("")
             && o.formula.as_ref() == sheet.formulas.get(&key)
             && o.style == sheet.cell_style_id.get(&key).copied().unwrap_or(0)
+            && (!sheet.forced_text.contains(&key) || matches!(o.kind.as_deref(), Some("s" | "str" | "inlineStr")))
     })
 }
 
@@ -149,6 +169,7 @@ pub fn render_sheet_xml(sheet: &SheetData) -> AppResult<Vec<u8>> {
         .keys()
         .chain(sheet.cell_style_id.keys())
         .chain(sheet.orig.keys())
+        .chain(sheet.formulas.keys())
         .copied()
         .collect();
     let in_place = |key: (u32, u32)| {
@@ -178,6 +199,24 @@ pub fn render_sheet_xml(sheet: &SheetData) -> AppResult<Vec<u8>> {
         }
     }
 
+    // Array/data table formula không được theo dõi: ô trong vùng của nó mà bị
+    // dời thì <f ref=...> sẽ sai -> từ chối thay vì âm thầm mất công thức.
+    let arrays: Vec<(u32, u32, u32, u32)> = sheet.orig.values().filter_map(|o| array_range(&o.raw)).collect();
+    if !arrays.is_empty() {
+        for (&(row, col), o) in &sheet.orig {
+            let Ok((c, r)) = ref_to_col_row(raw_ref(&o.raw)) else { continue };
+            if (r, c) != (row, col)
+                && arrays.iter().any(|a| (a.0..=a.2).contains(&c) && (a.1..=a.3).contains(&r))
+            {
+                return Err(AppError(format!(
+                    "NOT saved: array formula at {} would move (not supported)",
+                    raw_ref(&o.raw)
+                )));
+            }
+        }
+    }
+
+    let mut max = (sheet.max_row.max(1), sheet.max_col.max(1));
     let mut rows: BTreeMap<u32, String> = sheet.row_attrs.keys().map(|&r| (r, String::new())).collect();
     for key @ (row, col) in keys {
         let cell_ref = col_row_to_ref(col, row);
@@ -192,9 +231,16 @@ pub fn render_sheet_xml(sheet: &SheetData) -> AppResult<Vec<u8>> {
                     new_cell(sheet, key, &cell_ref, &p)
                 }
             }
+            // Chỉ đổi style ô array formula: giữ nguyên công thức.
+            Some(o) if array_range(&o.raw).is_some() && o.value == sheet.get(row, col).unwrap_or("") && !sheet.formulas.contains_key(&key) => {
+                let mut raw = o.raw.clone();
+                set_attr(&mut raw, "s", &sheet.cell_style_id.get(&key).copied().unwrap_or(0).to_string());
+                raw
+            }
             _ => new_cell(sheet, key, &cell_ref, &p),
         };
         if !xml.is_empty() {
+            max = (max.0.max(row), max.1.max(col));
             rows.entry(row).or_default().push_str(&xml);
         }
     }
@@ -220,7 +266,7 @@ pub fn render_sheet_xml(sheet: &SheetData) -> AppResult<Vec<u8>> {
     }
     let dim = format!(
         "<{p}dimension ref=\"A1:{}\"/>",
-        col_row_to_ref(sheet.max_col.max(1), sheet.max_row.max(1))
+        col_row_to_ref(max.1, max.0)
     );
 
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -249,6 +295,15 @@ pub fn render_sheet_xml(sheet: &SheetData) -> AppResult<Vec<u8>> {
     Ok(out.into_bytes())
 }
 
+/// (min_col, min_row, max_col, max_row) nếu ô là chủ array/data table formula.
+fn array_range(raw: &str) -> Option<(u32, u32, u32, u32)> {
+    if !raw.contains(" t=\"array\"") && !raw.contains(" t=\"dataTable\"") {
+        return None;
+    }
+    let f = &raw[raw.find("f ")?..];
+    crate::coord::parse_range(&attr_of(&f[..f.find('>')?], "ref")?).ok()
+}
+
 /// Ghi mới 1 cell: số là <v> số, TRUE/FALSE là boolean, còn lại inline string.
 fn new_cell(sheet: &SheetData, key: (u32, u32), cell_ref: &str, p: &str) -> String {
     let style = sheet.cell_style_id.get(&key).copied().unwrap_or(0);
@@ -259,7 +314,7 @@ fn new_cell(sheet: &SheetData, key: (u32, u32), cell_ref: &str, p: &str) -> Stri
         let t = t.map(|t| format!(" t=\"{t}\"")).unwrap_or_default();
         return format!(
             "<{p}c r=\"{cell_ref}\"{s}{t}><{p}f>{}</{p}f><{p}v>{}</{p}v></{p}c>",
-            xml_escape_text(f),
+            xml_escape_text(&with_xlfn(f)),
             xml_escape_text(&v)
         );
     }
@@ -274,7 +329,7 @@ fn new_cell(sheet: &SheetData, key: (u32, u32), cell_ref: &str, p: &str) -> Stri
     let same_text = sheet.orig.get(&key).is_some_and(|o| {
         o.value == value && matches!(o.kind.as_deref(), Some("s") | Some("str") | Some("inlineStr"))
     });
-    let text = was_text_number || same_text;
+    let text = was_text_number || same_text || sheet.forced_text.contains(&key);
     if !text && looks_numeric(value) {
         format!("<{p}c r=\"{cell_ref}\"{s}><{p}v>{value}</{p}v></{p}c>")
     } else if !text && (value == "TRUE" || value == "FALSE") {
@@ -567,48 +622,4 @@ fn default_styles_xml() -> Vec<u8> {
 <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
 </styleSheet>"#
         .to_vec()
-}
-
-
-
-/// Đổi tên 1 sheet trực tiếp trong xl/workbook.xml (chỉ đổi attribute name=
-/// của đúng <sheet> có r:id tương ứng), giữ nguyên mọi thứ khác.
-pub fn rename_sheet_in_workbook_xml(xml: &[u8], target_rid: &str, new_name: &str) -> AppResult<Vec<u8>> {
-    let mut reader = quick_xml::reader::Reader::from_reader(xml);
-    reader.trim_text(false);
-    let mut writer = Writer::new(Vec::new());
-    let mut buf = Vec::new();
-
-    loop {
-        match reader.read_event_into(&mut buf)? {
-            Event::Eof => break,
-            Event::Empty(e) if e.local_name().as_ref() == b"sheet" => {
-                let is_target = e.attributes().filter_map(|a| a.ok()).any(|a| {
-                    (a.key.as_ref() == b"r:id" || a.key.as_ref().ends_with(b":id"))
-                        && a.unescape_value().map(|v| v == target_rid).unwrap_or(false)
-                });
-                if is_target {
-                    let mut new_tag = BytesStart::new("sheet");
-                    for a in e.attributes().filter_map(|a| a.ok()) {
-                        let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
-                        if key == "name" {
-                            new_tag.push_attribute(("name", new_name));
-                        } else {
-                            let val = a.unescape_value()?.into_owned();
-                            new_tag.push_attribute((key.as_str(), val.as_str()));
-                        }
-                    }
-                    writer.write_event(Event::Empty(new_tag))?;
-                } else {
-                    writer.write_event(Event::Empty(e))?;
-                }
-            }
-            other => {
-                writer.write_event(other)?;
-            }
-        }
-        buf.clear();
-    }
-
-    Ok(writer.into_inner())
 }

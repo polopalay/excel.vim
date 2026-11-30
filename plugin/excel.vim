@@ -208,8 +208,8 @@ function! s:ExcelApplyCellStyles() abort
         let l:text = getline(l:line)
         " char_start/char_end là 1-based, inclusive (char index). byteidx()
         " nhận index 0-based -> char_start - 1 là ký tự đầu tiên cần tô.
-        let l:byte_start = byteidx(l:text, l:char_start - 1)
-        let l:byte_end = byteidx(l:text, l:char_end)
+        let l:byte_start = byteidxcomp(l:text, l:char_start - 1)
+        let l:byte_end = byteidxcomp(l:text, l:char_end)
         if l:byte_start < 0 || l:byte_end < 0
             continue
         endif
@@ -230,19 +230,16 @@ endfunction
 " s:ExcelCellRefAt(line, vcol): tìm cell Excel (ví dụ "B2") chứa vị trí
 " (line, vcol) trong buffer, dựa vào b:xlsx_cells đã parse từ @@META@@.
 "
-" QUAN TRỌNG: `vcol` phải là VIRTUAL COLUMN (kết quả của virtcol(), KHÔNG
-" phải col()/byte column), và so sánh trực tiếp với char_start/char_end từ
-" Rust — vì bảng ASCII không chứa tab và không có ký tự full-width (CJK),
-" nên virtual column trùng đúng với char index. Đây là điểm mấu chốt để xử
-" lý đúng các dòng có độ dài byte khác nhau do dấu tiếng Việt: byte offset
-" của "cùng 1 cột nhìn thấy" lệch nhau giữa các dòng, nhưng virtual column
-" (và char index) luôn nhất quán. KHÔNG dùng byteidx()/col() để so sánh vị
-" trí cell ở đây; byteidx() chỉ dùng khi tô highlight (xem
-" s:ExcelApplyCellStyles), vì đó là API duy nhất bắt buộc byte index.
+" `charcol` = số thứ tự ký tự (tính cả dấu tổ hợp) như phía Rust, KHÔNG phải
+" virtcol(): chữ CJK rộng 2 cột, dấu NFD rộng 0 cột.
 " ----------------------------------------------------------------------------
-function! s:ExcelCellRefAt(line, vcol) abort
+" byte column (col()) -> char column
+function! s:ExcelCharCol(line, bytecol) abort
+    return strchars(strpart(getline(a:line), 0, a:bytecol - 1)) + 1
+endfunction
+function! s:ExcelCellRefAt(line, charcol) abort
     for [l:char_start, l:char_end, l:cell_ref] in s:ExcelCellsOnLine(a:line)
-        if a:vcol >= l:char_start && a:vcol <= l:char_end
+        if a:charcol >= l:char_start && a:charcol <= l:char_end
             return l:cell_ref
         endif
     endfor
@@ -261,7 +258,7 @@ endfunction
 " ngoài bảng, hoặc file không phải buffer Excel).
 " ----------------------------------------------------------------------------
 function! s:ExcelCellAtCursor() abort
-    return s:ExcelCellRefAt(line('.'), virtcol('.'))
+    return s:ExcelCellRefAt(line('.'), s:ExcelCharCol(line('.'), col('.')))
 endfunction
 " ----------------------------------------------------------------------------
 " s:ExcelCellsInVisualSelection(line1, line2): trả về danh sách (không trùng
@@ -282,16 +279,15 @@ function! s:ExcelCellsInVisualSelection(line1, line2) abort
     if l:marks_match
         let l:pos1 = getpos("'<")
         let l:pos2 = getpos("'>")
-        let l:vcol1 = virtcol([a:line1, l:pos1[2]])
-        let l:vcol2 = virtcol([a:line2, l:pos2[2]])
-        " Nếu chạm '$' cuối dòng, kẹp lại theo cuối dòng cuối.
-        let l:line2_vcol_max = virtcol([a:line2, '$']) - 1
-        if l:vcol2 > l:line2_vcol_max
-            let l:vcol2 = l:line2_vcol_max
-        endif
+        " '$' cuối dòng (col rất lớn) tự kẹp về cuối dòng nhờ strpart.
+        let l:col1 = s:ExcelCharCol(a:line1, l:pos1[2])
+        let l:col2 = s:ExcelCharCol(a:line2, l:pos2[2])
+        " Block chọn theo cột HIỂN THỊ.
         if l:is_block
-            let l:block_col_min = min([l:vcol1, l:vcol2])
-            let l:block_col_max = max([l:vcol1, l:vcol2])
+            let l:v1 = virtcol([a:line1, l:pos1[2]])
+            let l:v2 = virtcol([a:line2, min([l:pos2[2], col([a:line2, '$']) - 1])])
+            let l:block_col_min = min([l:v1, l:v2])
+            let l:block_col_max = max([l:v1, l:v2])
         endif
     endif
 
@@ -305,17 +301,20 @@ function! s:ExcelCellsInVisualSelection(line1, line2) abort
             " Line-wise: lấy mọi cell trong dòng, không xét cột.
             let l:in_range = 1
         elseif l:is_block
-            let l:in_range = (l:char_end >= l:block_col_min && l:char_start <= l:block_col_max)
+            let l:text = getline(l:line_no)
+            let l:vstart = strdisplaywidth(strcharpart(l:text, 0, l:char_start - 1)) + 1
+            let l:vend = strdisplaywidth(strcharpart(l:text, 0, l:char_end))
+            let l:in_range = (l:vend >= l:block_col_min && l:vstart <= l:block_col_max)
         elseif l:line_no > a:line1 && l:line_no < a:line2
             " Char-wise, dòng giữa: lấy toàn dòng.
             let l:in_range = 1
         elseif a:line1 == a:line2
             " Char-wise, cùng dòng: cell phải giao với [vcol1, vcol2].
-            let l:in_range = (l:char_end >= l:vcol1 && l:char_start <= l:vcol2)
+            let l:in_range = (l:char_end >= l:col1 && l:char_start <= l:col2)
         elseif l:line_no == a:line1
-            let l:in_range = (l:char_end >= l:vcol1)
+            let l:in_range = (l:char_end >= l:col1)
         elseif l:line_no == a:line2
-            let l:in_range = (l:char_start <= l:vcol2)
+            let l:in_range = (l:char_start <= l:col2)
         endif
 
         if l:in_range && !has_key(l:seen, l:cell_ref)
@@ -389,9 +388,25 @@ function! s:ExcelCmd(mode, ...) abort
     for arg in a:000
         let l:cmd .= ' ' . shellescape(arg)
     endfor
+    " File bị chương trình khác sửa sau lần nạp cuối -> không ghi đè (:w! để ép).
+    " ponytail: so mtime giây + size; đổi sang hash nếu cần chính xác hơn.
+    if !exists('b:xlsx_stamps')
+        let b:xlsx_stamps = {}
+    endif
+    let l:file = b:xlsx_file
+    let l:writes = index(['open', 'sheets'], a:mode) < 0
+    if l:writes && has_key(b:xlsx_stamps, l:file)
+                \ && b:xlsx_stamps[l:file] != [getftime(l:file), getfsize(l:file)]
+        return systemlist('echo ' . shellescape('NOT saved: file changed on disk (:e! to reload, :w! to overwrite)') . ' && exit 1')
+    endif
     " Lệnh sửa file in lại bảng theo đúng mode hiển thị công thức hiện tại.
     let $EXCEL_SHOW_FORMULAS = get(b:, 'xlsx_show_formulas', 0) ? '1' : '0'
-    return systemlist(l:cmd)
+    let l:out = systemlist(l:cmd)
+    " Sau khi nạp (open) hoặc tự ghi: đây là bản mà buffer đang dựa vào.
+    if !v:shell_error && (a:mode ==# 'open' || (l:writes && has_key(b:xlsx_stamps, l:file)) || a:mode ==# 'create')
+        let b:xlsx_stamps[l:file] = [getftime(l:file), getfsize(l:file)]
+    endif
+    return l:out
 endfunction
 " ----------------------------------------------------------------------------
 " s:ExcelLoadIntoBuffer(): gọi binary excel với mode 'open' (hoặc bất kỳ mode
@@ -522,7 +537,7 @@ function! ExcelGoto(ref) abort
                 " Convert char-index -> byte-index để cursor() đứng đúng vị trí
                 " trên dòng có ký tự nhiều byte (tiếng Việt).
                 let l:line = l:i * 2 + 2
-                call cursor(l:line, byteidx(getline(l:line), l:char_start - 1) + 1)
+                call cursor(l:line, byteidxcomp(getline(l:line), l:char_start - 1) + 1)
                 return
             endif
         endfor
@@ -664,10 +679,16 @@ function! ExcelSave(...)
             echoerr 'File exists (add ! to override): ' . l:target
             return
         endif
+        let l:existed = filereadable(l:target)
         if writefile(readfile(b:xlsx_file, 'b'), l:target, 'b') != 0
             echoerr 'Cannot write ' . l:target
             return
         endif
+        if !l:existed
+            call setfperm(l:target, getfperm(b:xlsx_file))
+        endif
+    elseif v:cmdbang && has_key(get(b:, 'xlsx_stamps', {}), b:xlsx_file)
+        let l:forced = remove(b:xlsx_stamps, b:xlsx_file)
     endif
     " Tạo file tạm để chứa nội dung hiện tại của buffer
     let l:tmp = tempname()
@@ -677,9 +698,15 @@ function! ExcelSave(...)
     " binary ghi file và in luôn bảng mới -> 1 process, không mở lại
     let l:result = s:ExcelCmd('save', l:tmp, b:xlsx_sheet)
     let l:failed = v:shell_error
+    if !l:failed && !l:other
+        let b:xlsx_stamps[l:origin] = [getftime(l:origin), getfsize(l:origin)]
+    endif
     let b:xlsx_file = l:origin
     call delete(l:tmp)
     if l:failed
+        if exists('l:forced')
+            let b:xlsx_stamps[l:origin] = l:forced
+        endif
         echoerr join(l:result, "\n")
         return
     endif

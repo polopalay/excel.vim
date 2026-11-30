@@ -11,7 +11,7 @@
 //! drawings, ...) được giữ nguyên bytes-for-bytes khi ghi lại, để không làm
 //! hỏng định dạng / hình ảnh / công thức của các sheet không bị đụng tới.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct MergeRange {
@@ -95,6 +95,10 @@ pub struct SheetData {
     /// formula cả, chúng chỉ đọc `cells` như bình thường.
     pub formulas: BTreeMap<(u32, u32), String>,
     pub orig: BTreeMap<(u32, u32), OrigCell>,
+    /// Ô user ép kiểu chữ bằng dấu ' đầu (vd '007).
+    pub forced_text: BTreeSet<(u32, u32)>,
+    /// Công thức chỉ đổi ref do chèn/xoá dòng -> vẫn dùng được giá trị cache.
+    pub shifted_formulas: BTreeMap<(u32, u32), String>,
     /// Attribute của <row> (ht, hidden, s...), không gồm r/spans.
     pub row_attrs: BTreeMap<u32, String>,
     /// XML gốc của sheet; chỉ sheetData/mergeCells/dimension bị thay khi ghi.
@@ -209,11 +213,12 @@ impl SheetData {
                 && m.max_col >= min_col)
         });
 
-        // Xoá value các cell không phải top-left trong vùng mới
+        // Xoá value + công thức các cell không phải top-left trong vùng mới
         for r in min_row..=max_row {
             for c in min_col..=max_col {
                 if (r, c) != (min_row, min_col) {
                     self.cells.remove(&(r, c));
+                    self.formulas.remove(&(r, c));
                 }
             }
         }

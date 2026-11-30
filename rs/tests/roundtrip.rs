@@ -215,3 +215,306 @@ fn styles_are_registered_in_new_files() {
     assert!(run(&["addsheet", &b.0, "Two"]).0);
     assert!(run(&["delsheet", &b.0, "Two"]).0);
 }
+
+#[test]
+fn refuses_column_insert_and_delete() {
+    let b = Book::new("cols", ROWS, "");
+    let before = b.xml();
+    let t = b.table();
+    let edit = |f: &dyn Fn(&mut Vec<&str>)| {
+        t.lines().map(|l| if l.starts_with('|') { let mut c: Vec<&str> = l.split('|').collect(); f(&mut c); c.join("|") } else { l.to_string() }).collect::<Vec<_>>().join("\n")
+    };
+    assert!(!b.save(&edit(&|c| c.insert(2, " new "))).0);
+    assert!(!b.save(&edit(&|c| { c.remove(1); })).0);
+    assert_eq!(before, b.xml());
+    // thêm cột ở cuối vẫn được
+    assert!(b.save(&edit(&|c| c.insert(c.len() - 1, " z "))).0);
+}
+
+#[test]
+fn huge_range_and_symlink_and_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>SUM(C1:ZZ200000)</f><v>0</v></c></row>"#;
+    let b = Book::new("huge", rows, "");
+    std::fs::set_permissions(&b.0, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link = format!("{}.link.xlsx", b.0);
+    std::fs::remove_file(&link).ok();
+    std::os::unix::fs::symlink(&b.0, &link).unwrap();
+    let l = Book(link.clone());
+    l.edit("| 1 ", "| 2 ");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::metadata(&b.0).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(b.xml().contains("<v>2</v>"));
+}
+
+// ---- hồi quy cho đợt review ----
+
+fn num(n: u32, v: &str) -> String {
+    format!(r#"<row r="{n}"><c r="A{n}"><v>{v}</v></c></row>"#)
+}
+
+/// File mới, lưu 1 bảng, trả về sheet XML.
+fn fresh(name: &str, table: &str) -> (Book, String) {
+    let path = format!("{}/{name}.xlsx", env!("CARGO_TARGET_TMPDIR"));
+    std::fs::remove_file(&path).ok();
+    let b = Book(path);
+    b.table();
+    let (ok, o) = b.save(table);
+    assert!(ok, "{o}");
+    let x = b.xml();
+    (b, x)
+}
+
+fn has(x: &str, wanted: &[&str]) {
+    for w in wanted {
+        assert!(x.contains(w), "missing {w}\n{x}");
+    }
+}
+
+#[test]
+fn new_formulas_with_empty_or_unsupported_result_are_kept() {
+    let (_, x) = fresh("empty_formula", r#"| =Z1 | ="" | =IF(1>2,5,"") | =LOG10(100) | =ATAN2(1,1) |"#);
+    has(&x, &["<f>Z1</f><v>0</v>", "<f>\"\"</f>", "<f>IF(1&gt;2,5,\"\")</f>", "<f>LOG10(100)</f>", "<f>ATAN2(1,1)</f>"]);
+}
+
+#[test]
+fn row_shift_only_touches_real_refs() {
+    let f = "Sheet2!A1*1E5+'Q1 data'!B2+SUM(Table1[Col1])+A2+LOG10(A2)";
+    let rows = format!(r#"{}<row r="2"><c r="A2"><v>2</v></c><c r="B2"><f>{f}</f><v>1</v></c></row>"#, num(1, "1"));
+    let b = Book::new("refs", &rows, "");
+    let t = b.table();
+    let mut lines: Vec<&str> = t.lines().collect();
+    let blank = lines[1].replace('1', " ");
+    lines.splice(1..1, [blank.as_str(), lines[0]]);
+    assert!(b.save(&lines.join("\n")).0);
+    has(&b.xml(), &["<f>Sheet2!A1*1E5+'Q1 data'!B2+SUM(Table1[Col1])+A3+LOG10(A3)</f>"]);
+}
+
+#[test]
+fn deleted_single_ref_becomes_ref_error() {
+    let rows = format!(r#"{}{}<row r="3"><c r="A3"><f>A1+1</f><v>2</v></c></row>"#, num(1, "1"), num(2, "2"));
+    let b = Book::new("referr", &rows, "");
+    let t = b.table();
+    let mut lines: Vec<&str> = t.lines().collect();
+    lines.drain(1..3);
+    assert!(b.save(&lines.join("\n")).0);
+    has(&b.xml(), &[r#"t="e"><f>#REF!+1</f><v>#REF!</v>"#]);
+}
+
+#[test]
+fn moving_array_formula_is_refused() {
+    let rows = format!(r#"{}<row r="2"><c r="A2"><f t="array" ref="A2">SUM(A1:A1*2)</f><v>2</v></c></row>"#, num(1, "1"));
+    let b = Book::new("array", &rows, "");
+    let before = b.xml();
+    let t = b.table();
+    let mut lines: Vec<&str> = t.lines().collect();
+    lines.drain(1..3);
+    let (ok, o) = b.save(&lines.join("\n"));
+    assert!(!ok && o.contains("array formula"), "{o}");
+    assert_eq!(before, b.xml());
+    assert!(run(&["togglebold", &b.0, "A2"]).0);
+    has(&b.xml(), &[r#"<f t="array" ref="A2">SUM(A1:A1*2)</f>"#]);
+}
+
+#[test]
+fn multiline_formula_unchanged_in_formula_mode() {
+    let b = Book::new("multi", "<row r=\"1\"><c r=\"A1\"><f>1+\n2</f><v>3</v></c></row>", "");
+    let (_, out) = run(&["open", &b.0, "", "1"]);
+    let before = b.xml();
+    assert!(b.save(out.split("\n@@META@@").next().unwrap()).0);
+    assert_eq!(before, b.xml());
+}
+
+#[test]
+fn merge_drops_hidden_formula_and_rejects_hidden_input() {
+    let (b, _) = fresh("merge_f", "| 1 | =A1+1 |\n| =B1 | 2 |");
+    assert!(run(&["merge", &b.0, "A1:B1"]).0);
+    has(&b.xml(), &[r#"<mergeCell ref="A1:B1"/>"#]);
+    assert!(!b.xml().contains("A1+1"), "{}", b.xml());
+    let (b, _) = fresh("merge_v", "| top | x |\n| | y |");
+    assert!(run(&["merge", &b.0, "A1:A2"]).0);
+    let before = b.xml();
+    let t = b.table();
+    let mut lines: Vec<String> = t.lines().map(str::to_string).collect();
+    lines[3] = lines[3].replacen("     ", "  z  ", 1);
+    let (ok, o) = b.save(&lines.join("\n"));
+    assert!(!ok && o.contains("merged cell"), "{o}");
+    assert_eq!(before, b.xml());
+}
+
+#[test]
+fn semantics_match_excel() {
+    let (_, x) = fresh(
+        "semantics",
+        r#"| '10 | =SUM(A1) | =2^3^2 | ="1"=1 | =AND(1/0,TRUE) | =ROUND("a",1) | ="a""b" | =1+2) | =IFERROR(1/0,7) | =IFERROR(VLOOKUP(1,A1,1),7) | =_xlfn.CONCAT("a") | =CONCAT("b") |"#,
+    );
+    has(&x, &[
+        r#"t="inlineStr"><is><t xml:space="preserve">10</t>"#,
+        "<f>SUM(A1)</f><v>0</v>",
+        "<f>2^3^2</f><v>64</v>",
+        r#"<f>"1"=1</f><v>0</v>"#,
+        r#"t="e"><f>AND(1/0,TRUE)</f><v>#DIV/0!</v>"#,
+        r##"<f>ROUND("a",1)</f><v>#VALUE!</v>"##,
+        r#"<f>"a""b"</f><v>a"b</v>"#,
+        "<f>1+2)</f><v>#NAME?</v>",
+        "<f>IFERROR(1/0,7)</f><v>7</v>",
+        "<f>IFERROR(VLOOKUP(1,A1,1),7)</f><v>#NAME?</v>",
+        r#"<f>_xlfn.CONCAT("b")</f><v>b</v>"#,
+    ]);
+}
+
+#[test]
+fn unsupported_formula_feeds_cached_value_and_precision_is_kept() {
+    let rows = r#"<row r="1"><c r="A1"><f>Sheet2!A1</f><v>100</v></c><c r="B1"><f>MAX(A1,5)</f><v>100</v></c><c r="C1"><f>COUNT(A1)</f><v>1</v></c><c r="D1"><f>1/3</f><v>0.33333333333333331</v></c><c r="E1"><f>1E-12+0</f><v>9.9999999999999998E-13</v></c><c r="F1"><v>1</v></c></row>"#;
+    let b = Book::new("cached", rows, "");
+    let before = std::fs::read(&b.0).unwrap();
+    assert!(b.save(&b.table()).0);
+    assert_eq!(before, std::fs::read(&b.0).unwrap(), "{}", b.xml());
+}
+
+#[test]
+fn typed_input_is_normalized() {
+    let (_, x) = fresh("input", "| .5 | +5 | true | '007 | -.25 |");
+    has(&x, &["<v>0.5</v>", r#"<c r="B1"><v>5</v>"#, r#"t="b"><v>1</v>"#, ">007<", "<v>-0.25</v>"]);
+}
+
+#[test]
+fn control_chars_and_nan_text_stay_valid() {
+    let (_, x) = fresh("ctrl", "| a\u{1}b | =\"nan\" |");
+    has(&x, &[">ab<", r#"t="str"><f>"nan"</f><v>nan</v>"#]);
+}
+
+#[test]
+fn long_dependency_chain_and_large_edit_finish() {
+    const N: u32 = 20_000;
+    let mut rows: String = (1..N)
+        .map(|i| format!(r#"<row r="{i}"><c r="A{i}"><f>A{}+1</f><v>0</v></c></row>"#, i + 1))
+        .collect();
+    rows.push_str(&num(N, "1"));
+    let b = Book::new("chain", &rows, "");
+    let t = b.table();
+    let mut lines: Vec<String> = t.lines().map(str::to_string).collect();
+    let last = lines.len() - 2;
+    lines[1] = "| first |".into();
+    lines[last] = "| 5 |".into();
+    let started = std::time::Instant::now();
+    let (ok, o) = b.save(&lines.join("\n"));
+    assert!(ok, "{}", &o[..o.len().min(500)]);
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    has(&b.xml(), &[&format!("<f>A3+1</f><v>{}</v>", N + 3)]);
+}
+
+#[test]
+fn far_cells_do_not_blow_up_and_survive() {
+    let rows = format!(r#"{}<row r="100000"><c r="H100000" s="1"/></row>"#, num(1, "1"));
+    let b = Book::new("far", &rows, "");
+    assert!(b.table().len() < 100);
+    b.edit("| 1 ", "| 2 ");
+    has(&b.xml(), &[r#"<c r="H100000" s="1"/>"#, "<v>2</v>"]);
+    let b = Book::new("toobig", r#"<row r="1048576"><c r="XFD1048576"><v>1</v></c></row>"#, "");
+    let (ok, o) = run(&["open", &b.0]);
+    assert!(!ok && o.contains("too large"), "{o}");
+}
+
+#[test]
+fn sheet_names_are_validated() {
+    let (b, _) = fresh("names", "| 1 |");
+    for bad in ["sheet1", "a/b", "[x]", "", "  ", "'x", &"n".repeat(32)] {
+        assert!(!run(&["addsheet", &b.0, bad]).0, "{bad:?}");
+    }
+    assert!(run(&["rensheet", &b.0, "Sheet1", "SHEET1"]).0);
+}
+
+#[test]
+fn rename_and_delete_keep_workbook_consistent() {
+    let (b, _) = fresh("sheets", "| 1 |");
+    assert!(run(&["addsheet", &b.0, "B"]).0);
+    assert!(run(&["addsheet", &b.0, "C"]).0);
+    // thêm công thức + definedName trỏ sang B, tab đang chọn là C
+    let mut parts = Vec::new();
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&b.0).unwrap()).unwrap();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        let name = f.name().to_string();
+        if name == "xl/workbook.xml" {
+            s = s.replace("<sheets>", r#"<bookViews><workbookView activeTab="2"/></bookViews><sheets>"#).replace(
+                "</sheets>",
+                r#"</sheets><definedNames><definedName name="x">B!$A$1</definedName><definedName name="y" localSheetId="2">C!$A$1</definedName></definedNames>"#,
+            );
+        }
+        if name == "xl/worksheets/sheet1.xml" {
+            s = s.replace("<v>1</v></c>", r#"<v>1</v></c><c r="B1"><f>B!A1+1</f><v>1</v></c>"#);
+        }
+        parts.push((name, s));
+    }
+    parts.push(("xl/worksheets/_rels/sheet2.xml.rels".into(), "<Relationships/>".into()));
+    let mut w = zip::ZipWriter::new(std::fs::File::create(&b.0).unwrap());
+    for (n, s) in parts {
+        w.start_file(n, zip::write::FileOptions::default()).unwrap();
+        w.write_all(s.as_bytes()).unwrap();
+    }
+    w.finish().unwrap();
+
+    let (ok, o) = run(&["delsheet", &b.0, "B"]);
+    assert!(!ok && o.contains("refer"), "{o}");
+    assert!(run(&["rensheet", &b.0, "B", "Q 1's"]).0);
+    has(&b.xml(), &["<f>&apos;Q 1&apos;&apos;s&apos;!A1+1</f>"]);
+    has(&b.part("xl/workbook.xml"), &["Q 1&apos;&apos;s&apos;!$A$1"]);
+    assert!(run(&["sheets", &b.0]).1.contains("Q 1's"));
+    b.edit("| 1 | 1", "| 1 | 9");
+    assert!(run(&["delsheet", &b.0, "Q 1's"]).0);
+    let w = b.part("xl/workbook.xml");
+    has(&w, &[r#"activeTab="1""#, r#"localSheetId="1""#]);
+    assert!(!w.contains("Q 1"), "{w}");
+    assert!(b.part("xl/worksheets/_rels/sheet2.xml.rels").is_empty());
+}
+
+#[test]
+fn deleting_non_self_closing_sheet_works() {
+    let (b, _) = fresh("paired", "| 1 |");
+    assert!(run(&["addsheet", &b.0, "B"]).0);
+    let mut z = zip::ZipArchive::new(std::fs::File::open(&b.0).unwrap()).unwrap();
+    let mut parts = Vec::new();
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        if f.name() == "xl/workbook.xml" {
+            s = s.replace(r#"r:id="rId2"/>"#, r#"r:id="rId2"></sheet>"#);
+        }
+        parts.push((f.name().to_string(), s));
+    }
+    let mut w = zip::ZipWriter::new(std::fs::File::create(&b.0).unwrap());
+    for (n, s) in parts {
+        w.start_file(n, zip::write::FileOptions::default()).unwrap();
+        w.write_all(s.as_bytes()).unwrap();
+    }
+    w.finish().unwrap();
+    assert!(run(&["delsheet", &b.0, "B"]).0);
+    assert_eq!(run(&["sheets", &b.0]).1.trim(), "Sheet1");
+}
+
+#[test]
+fn quoted_color_phonetic_and_empty_font() {
+    let (b, _) = fresh("color", "| 1 |");
+    let (ok, o) = run(&["setbg", &b.0, "A1", "\"#FFE599\""]);
+    assert!(ok, "{o}");
+    let b = Book::new("rph", r#"<row r="1"><c r="A1" t="inlineStr"><is><t>漢</t><rPh sb="0" eb="1"><t>かん</t></rPh></is></c></row>"#, "");
+    assert!(!b.table().contains('か'), "{}", b.table());
+}
+
+#[test]
+fn row_shift_keeps_cached_value_of_unsupported_formula() {
+    let rows = r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><f>VLOOKUP(A2,A2:A3,1)</f><v>2</v></c></row><row r="2"><c r="A2"><v>2</v></c></row><row r="3"><c r="A3"><v>3</v></c><c r="B3"><f>VLOOKUP(A3,A3:A3,1)</f><v>3</v></c></row>"#;
+    let b = Book::new("shiftcache", rows, "");
+    let t = b.table();
+    let line = t.lines().find(|l| l.starts_with("| 2 ")).unwrap().to_string();
+    let border = t.lines().next().unwrap();
+    let new_row = line.replacen('2', "9", 1);
+    let (ok, o) = b.save(&t.replacen(&line, &format!("{new_row}\n{border}\n{line}"), 1));
+    assert!(ok, "{o}");
+    // B1 không dời nhưng ref đổi -> ghi ref mới; B4 dời -> giữ cache.
+    has(&b.xml(), &["<f>VLOOKUP(A3,A3:A4,1)</f><v>2</v>", "<f>VLOOKUP(A4,A4:A4,1)</f><v>3</v>"]);
+}

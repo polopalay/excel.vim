@@ -27,6 +27,11 @@ use std::collections::HashSet;
 ///
 /// Trả về (text_output, spans) — spans[i][j] = (char_start, char_end) 1-based
 /// inclusive-start exclusive-end của cell j trong row i (cho Vim metadata).
+/// Độ rộng hiển thị trên terminal: chữ CJK/emoji = 2, dấu tổ hợp (NFD) = 0.
+fn width(s: &str) -> usize {
+    s.chars().map(|c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(1)).sum()
+}
+
 pub fn render_with_spans(
     rows: &[Vec<String>],
     coords_rows: &[Vec<(u32, u32)>],
@@ -66,7 +71,7 @@ pub fn render_with_spans(
                 continue;
             }
             let (_, sc) = coords_rows[row_idx][cell_idx];
-            let len = v.chars().count();
+            let len = width(v);
             if len > col_widths[sc as usize] {
                 col_widths[sc as usize] = len;
             }
@@ -109,7 +114,7 @@ pub fn render_with_spans(
                     continue;
                 }
                 let (_, sc) = coords_rows[row_idx][cell_idx];
-                let len = v.chars().count();
+                let len = width(v);
                 let mut current_total: usize = 0;
                 for cc in sc..(sc + span) {
                     current_total += col_widths[cc as usize];
@@ -159,7 +164,7 @@ pub fn render_with_spans(
             // Sau pass phân phối, base luôn >= len. Nhưng vẫn safety check
             // cho cell single-span có content dài bất thường (đã được lo
             // ở pass tính col_widths, nhưng để chắc).
-            let len = v.chars().count();
+            let len = width(v);
             if len > base {
                 base = len;
             }
@@ -202,13 +207,12 @@ pub fn render_with_spans(
             col_pos += 1;
             let start = col_pos + 1;
             out.push_str(v);
-            let len = v.chars().count();
-            col_pos += len;
+            col_pos += v.chars().count(); // span tính theo ký tự
             let end = col_pos + 1;
             spans.push((start, end));
 
             let cell_w = cell_display_widths[row_idx][cell_idx];
-            let pad = cell_w.saturating_sub(len);
+            let pad = cell_w.saturating_sub(width(v));
             out.push_str(&" ".repeat(pad));
             col_pos += pad;
             // Kết thúc của TOÀN cell (kể cả padding " " sau text). Đây là
